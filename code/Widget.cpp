@@ -4,6 +4,10 @@
 #include "FileScanWorker.hpp"
 #include "EncodingDetectWorker.hpp"
 #include "FileConvertWorker.hpp"
+#include "BackupUtil.hpp"
+#include "EncodingNames.hpp"
+#include "PreviewDialog.hpp"
+#include "ReportWriter.hpp"
 
 #include <QHeaderView>
 #include <QStandardItemModel>
@@ -141,6 +145,9 @@ Widget::Widget(QWidget* parent)
     , ui_backup(nullptr)
     , ui_search(nullptr)
     , ui_statusFilter(nullptr)
+    , ui_preview(nullptr)
+    , ui_restore(nullptr)
+    , ui_export(nullptr)
     , ui_statusBar(nullptr)
     , m_busy(false)
     , m_fromDrop(false)
@@ -304,11 +311,25 @@ void Widget::initToolBar()
     ui_ConvertTo->setDefault(true);
     connect(ui_ConvertTo, &QPushButton::clicked, this, &Widget::convertToSlot);
 
+    ui_preview = new QPushButton(tr("Preview..." /* "预览..." */), this);
+    ui_preview->setToolTip(tr("Check the result of the selected file before converting (Ctrl+P)" /* "转换前先查看选中文件的结果（Ctrl+P）" */));
+    connect(ui_preview, &QPushButton::clicked, this, &Widget::onPreviewSelected);
+
+    ui_restore = new QPushButton(tr("Undo Conversion" /* "撤销转换" */), this);
+    ui_restore->setToolTip(tr("Restore the selected files from their .bak backup" /* "用 .bak 备份还原选中的文件" */));
+    connect(ui_restore, &QPushButton::clicked, this, &Widget::onRestoreFromBackup);
+
+    ui_export = new QPushButton(tr("Export Report..." /* "导出报告..." */), this);
+    ui_export->setToolTip(tr("Save the current list with encodings and results as a CSV file" /* "把当前列表的编码与结果另存为 CSV 文件" */));
+    connect(ui_export, &QPushButton::clicked, this, &Widget::onExportReport);
+
     ui_Exit = new QPushButton(tr("Exit" /* "退出" */), this);
     connect(ui_Exit, &QPushButton::clicked, this, &Widget::close);
 
     QHBoxLayout* btnLayout = new QHBoxLayout();
     btnLayout->setSpacing(8);
+    // 第一行只放"整体操作"：添加、清空、统一输出、备份、转换。
+    // 针对选中行的操作放第二行，否则窄窗口下所有按钮都会被挤压到看不清文字。
     btnLayout->addWidget(ui_fileSelect);
     btnLayout->addWidget(ui_dirSelect);
     btnLayout->addWidget(ui_clearList);
@@ -349,6 +370,11 @@ void Widget::initFilterBar()
     filterLayout->addWidget(ui_search, 1);
     filterLayout->addWidget(ui_statusFilter);
 
+    // 针对"选中行"的操作放在这一行，和筛选控件同一栏，宽度不够时可以自然收缩
+    filterLayout->addWidget(ui_preview);
+    filterLayout->addWidget(ui_restore);
+    filterLayout->addWidget(ui_export);
+
     QVBoxLayout* mainLayout = qobject_cast<QVBoxLayout*>(this->layout());
     if (mainLayout) {
         // 插到工具栏之后、表格之前
@@ -370,6 +396,9 @@ void Widget::initShortcuts()
     addShortcut(QKeySequence(QStringLiteral("Ctrl+Return")), &Widget::convertToSlot); // Ctrl+Enter
     addShortcut(QKeySequence(QStringLiteral("Ctrl+L")), &Widget::onClearList);
     addShortcut(QKeySequence::Find, &Widget::focusSearchField);                      // Ctrl+F
+    addShortcut(QKeySequence(QStringLiteral("Ctrl+P")), &Widget::onPreviewSelected);
+    addShortcut(QKeySequence(QStringLiteral("Ctrl+E")), &Widget::onExportReport);
+    addShortcut(QKeySequence(QStringLiteral("Ctrl+Z")), &Widget::onRestoreFromBackup);
 
     // Delete 只在表格获得焦点时生效，避免抢走搜索框里的删除键
     QShortcut* del = new QShortcut(QKeySequence::Delete, ui_fileTable);
@@ -1037,15 +1066,25 @@ void Widget::onTableContextMenu(const QPoint& pos)
 
     // 所有列都提供文件操作，不再只限前两列
     if (selectedCount == 1) {
+        QAction* previewAction = menu.addAction(tr("Preview Conversion" /* "预览转换结果" */));
         QAction* openLocationAction = menu.addAction(tr("Open Location" /* "打开所在位置" */));
         QAction* openDefaultAction = menu.addAction(tr("Open with Default App" /* "用默认程序打开" */));
         QAction* copyPathAction = menu.addAction(tr("Copy Full Path" /* "复制完整路径" */));
+        menu.addSeparator();
+        QAction* restoreAction = menu.addAction(tr("Undo Conversion" /* "撤销转换" */));
         QAction* removeAction = menu.addAction(tr("Remove" /* "移除" */));
 
+        connect(previewAction, &QAction::triggered, this, &Widget::onPreviewSelected);
         connect(openLocationAction, &QAction::triggered, this, &Widget::onOpenFileLocation);
         connect(openDefaultAction, &QAction::triggered, this, &Widget::onOpenWithNotepad);
         connect(copyPathAction, &QAction::triggered, this, &Widget::onCopyFilePath);
+        connect(restoreAction, &QAction::triggered, this, &Widget::onRestoreFromBackup);
         connect(removeAction, &QAction::triggered, this, &Widget::onRemoveSelected);
+
+        // 没有备份就不给点：避免点了才弹"没有可用备份"
+        const QString backup = ui_fileModel->item(rows.first(), COL_STATUS)->data(ROLE_BACKUP).toString();
+        restoreAction->setEnabled(rowStatus(rows.first()) == StatusDone
+                                  && !backup.isEmpty() && QFileInfo::exists(backup));
     }
     else {
         QAction* removeAction = menu.addAction(
@@ -1593,6 +1632,292 @@ void Widget::onFileConvertError(const QString& filePath, const QString& error)
     recordFailure(filePath, error);
 }
 
+void Widget::onFileConverted(const QString& filePath, const QString& backupPath)
+{
+    // 记下本次实际写入的备份路径，撤销时直接用它，不必再猜 .bak 序号
+    for (int row = 0; row < ui_fileModel->rowCount(); ++row) {
+        QStandardItem* pathItem = ui_fileModel->item(row, COL_FULLPATH);
+        if (!pathItem || pathItem->text() != filePath) {
+            continue;
+        }
+        QStandardItem* statusItem = ui_fileModel->item(row, COL_STATUS);
+        if (statusItem) {
+            statusItem->setData(backupPath, ROLE_BACKUP);
+        }
+        break;
+    }
+}
+
+// ==================== 预览 / 撤销 / 报告 ====================
+
+QString Widget::statusText(int status) const
+{
+    switch (status) {
+    case StatusSkipped: return tr("No change" /* "无需转换" */);
+    case StatusDone:    return tr("Converted" /* "已转换" */);
+    case StatusFailed:  return tr("Failed" /* "失败" */);
+    case StatusUnknown: return tr("Needs encoding" /* "待指定编码" */);
+    case StatusPending:
+    default:            return tr("Ready" /* "待转换" */);
+    }
+}
+
+void Widget::onPreviewSelected()
+{
+    const QVector<int> rows = selectedSourceRows();
+    if (rows.isEmpty()) {
+        return;
+    }
+
+    // 多选时逐个查看太慢：这里只预览当前行，但提示还有多少个
+    const int row = currentSourceRow() >= 0 && rows.contains(currentSourceRow())
+                        ? currentSourceRow()
+                        : rows.first();
+
+    QStandardItem* pathItem = ui_fileModel->item(row, COL_FULLPATH);
+    QStandardItem* fromItem = ui_fileModel->item(row, COL_ENCODE);
+    QStandardItem* toItem   = ui_fileModel->item(row, COL_OUT_ENCODE);
+    if (!pathItem || !fromItem || !toItem) {
+        return;
+    }
+
+    if (rowStatus(row) == StatusUnknown) {
+        QMessageBox::information(this, tr("Preview" /* "预览" */),
+            tr("The source encoding is unknown. Set it before previewing." /* "源编码未知，请先指定源编码。" */));
+        return;
+    }
+
+    PreviewDialog dialog(pathItem->text(), fromItem->text(), toItem->text(), this);
+    dialog.exec();
+}
+
+void Widget::onRestoreFromBackup()
+{
+    const QVector<int> rows = selectedSourceRows();
+    if (rows.isEmpty()) {
+        return;
+    }
+
+    // 先筛出真正能还原的行，避免"部分成功"造成误解
+    QVector<int>     restorable;
+    QStringList      backupPaths;
+    for (int row : rows) {
+        QStandardItem* statusItem = ui_fileModel->item(row, COL_STATUS);
+        if (!statusItem || rowStatus(row) != StatusDone) {
+            continue;
+        }
+        const QString backup = statusItem->data(ROLE_BACKUP).toString();
+        if (backup.isEmpty() || !QFileInfo::exists(backup)) {
+            continue;
+        }
+        restorable.append(row);
+        backupPaths.append(backup);
+    }
+
+    if (restorable.isEmpty()) {
+        QMessageBox::information(this, tr("Undo Conversion" /* "撤销转换" */),
+            tr("None of the selected files has a usable backup." /* "选中的文件都没有可用的备份。" */));
+        return;
+    }
+
+    const auto reply = QMessageBox::question(
+        this, tr("Undo Conversion" /* "撤销转换" */),
+        tr("Restore %1 file(s) from backup?\nThis overwrites the current content and deletes the backup." /* "用备份还原 %1 个文件？\n这会覆盖当前内容并删除该备份。" */)
+            .arg(restorable.size()),
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+    if (reply != QMessageBox::Yes) {
+        return;
+    }
+
+    setUiBusy(true);
+    int succeeded = 0;
+    QStringList failed;
+    for (int i = 0; i < restorable.size(); ++i) {
+        const int row = restorable.at(i);
+        QStandardItem* pathItem = ui_fileModel->item(row, COL_FULLPATH);
+        if (!pathItem) {
+            continue;
+        }
+
+        QString usedBackup;
+        QString error;
+        if (BackupUtil::restore(pathItem->text(), &usedBackup, &error)) {
+            ++succeeded;
+            // 还原后文件回到源编码内容，状态回到"待转换"
+            QStandardItem* statusItem = ui_fileModel->item(row, COL_STATUS);
+            if (statusItem) {
+                statusItem->setData(QString(), ROLE_BACKUP);
+            }
+            QStandardItem* fromItem = ui_fileModel->item(row, COL_ENCODE);
+            QStandardItem* toItem   = ui_fileModel->item(row, COL_OUT_ENCODE);
+            const bool sameEncoding = fromItem && toItem && fromItem->text() == toItem->text();
+            setRowStatus(row, sameEncoding ? StatusSkipped : StatusPending);
+        }
+        else {
+            failed.append(QString("%1  —  %2").arg(pathItem->text(), error));
+        }
+    }
+    setUiBusy(false);
+
+    refreshFilterView();
+    updateActionStates();
+
+    if (failed.isEmpty()) {
+        QMessageBox::information(this, tr("Undo Conversion" /* "撤销转换" */),
+            tr("Restored %1 file(s) from backup." /* "已从备份还原 %1 个文件。" */).arg(succeeded));
+    }
+    else {
+        QMessageBox::warning(this, tr("Undo Conversion" /* "撤销转换" */),
+            tr("Restored %1 file(s), %2 failed:" /* "已还原 %1 个，%2 个失败：" */)
+                .arg(succeeded).arg(failed.size())
+            + "\n\n" + failed.join("\n"));
+    }
+}
+
+QVector<ReportWriter::Row> Widget::collectReportRows() const
+{
+    QVector<ReportWriter::Row> rows;
+    for (int row = 0; row < ui_fileModel->rowCount(); ++row) {
+        ReportWriter::Row entry;
+        QStandardItem* nameItem = ui_fileModel->item(row, COL_NAME);
+        QStandardItem* sizeItem = ui_fileModel->item(row, COL_SIZE);
+        QStandardItem* fromItem = ui_fileModel->item(row, COL_ENCODE);
+        QStandardItem* toItem   = ui_fileModel->item(row, COL_OUT_ENCODE);
+        QStandardItem* pathItem = ui_fileModel->item(row, COL_FULLPATH);
+        QStandardItem* statusItem = ui_fileModel->item(row, COL_STATUS);
+
+        entry.fileName = nameItem ? nameItem->text() : QString();
+        entry.filePath = pathItem ? pathItem->text() : QString();
+        entry.size     = sizeItem ? sizeItem->text() : QString();
+        entry.fromEncoding = fromItem ? fromItem->text() : QString();
+        entry.toEncoding   = toItem ? toItem->text() : QString();
+        entry.status   = statusText(rowStatus(row));
+
+        // 补充信息列：优先放失败原因，其次是备份路径
+        if (statusItem) {
+            const QString backup = statusItem->data(ROLE_BACKUP).toString();
+            if (rowStatus(row) == StatusFailed) {
+                for (const auto& failure : m_failures) {
+                    if (failure.first == entry.filePath) {
+                        entry.detail = failure.second;
+                        break;
+                    }
+                }
+            }
+            else if (!backup.isEmpty()) {
+                entry.detail = tr("Backup: %1" /* "备份：%1" */).arg(backup);
+            }
+        }
+
+        rows.append(entry);
+    }
+    return rows;
+}
+
+bool Widget::confirmCharacterLoss(const QList<QPair<int, QString>>& filesToConvert)
+{
+    // 逐文件读一遍源内容，统计无法映射到目标编码的字符。
+    // 文件多时只看前面一段，够判断兼容性即可。
+    const int kSampleFiles = 50;
+    QStringList samples;
+    int affectedFiles = 0;
+    int totalLost = 0;
+
+    int checked = 0;
+    for (const auto& pair : filesToConvert) {
+        if (checked >= kSampleFiles) {
+            break;
+        }
+        const int row = pair.first;
+        const QString filePath = pair.second;
+
+        QStandardItem* fromItem = ui_fileModel->item(row, COL_ENCODE);
+        QStandardItem* toItem   = ui_fileModel->item(row, COL_OUT_ENCODE);
+        if (!fromItem || !toItem) {
+            continue;
+        }
+
+        ++checked;
+        const QString lost = PreviewDialog::inspect(filePath, fromItem->text(), toItem->text());
+        if (lost.isEmpty()) {
+            continue;
+        }
+
+        ++affectedFiles;
+        totalLost += lost.toInt();
+        if (samples.size() < 10) {
+            samples.append(tr("%1: %2 character(s)" /* "%1：%2 个字符" */)
+                               .arg(QFileInfo(filePath).fileName(), lost));
+        }
+    }
+
+    if (affectedFiles == 0) {
+        return true;
+    }
+
+    QString message = tr("%1 of %2 checked file(s) contain characters that cannot be represented in the target encoding.\nThey will be written as '?' and cannot be undone unless you keep a backup." /* "抽查的 %2 个文件中有 %1 个含有目标编码无法表示的字符。\n这些字符会被写成 '?'，若不保留备份将无法恢复。" */)
+                          .arg(affectedFiles)
+                          .arg(checked);
+    message += "\n\n" + samples.join("\n");
+    if (filesToConvert.size() > kSampleFiles) {
+        message += "\n" + tr("(Only the first %1 file(s) were checked.)" /* "（仅检查了前 %1 个文件。）" */)
+                               .arg(kSampleFiles);
+    }
+    if (!ui_backup->isChecked()) {
+        message += "\n\n" + tr("Backup is currently disabled." /* "当前未启用备份。" */);
+    }
+    message += "\n\n" + tr("Continue anyway?" /* "仍要继续吗？" */);
+
+    const auto reply = QMessageBox::warning(
+        this, tr("Possible Character Loss" /* "可能存在字符丢失" */),
+        message,
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+    return reply == QMessageBox::Yes;
+}
+
+void Widget::onExportReport()
+{
+    if (ui_fileModel->rowCount() == 0) {
+        return;
+    }
+
+    const QString startDir = m_lastDir.isEmpty() ? QDir::homePath() : m_lastDir;
+    const QString suggested = ReportWriter::suggestedFileName(startDir, QStringLiteral("conversion-report"));
+
+    const QString path = QFileDialog::getSaveFileName(
+        this, tr("Export Report" /* "导出报告" */), suggested,
+        tr("CSV Files (*.csv)" /* "CSV 文件 (*.csv)" */));
+    if (path.isEmpty()) {
+        return;
+    }
+
+    QString error;
+    if (!ReportWriter::write(path, collectReportRows(), &error)) {
+        QMessageBox::critical(this, tr("Export Report" /* "导出报告" */),
+            tr("Cannot write the report:\n%1" /* "无法写入报告：\n%1" */).arg(error));
+        return;
+    }
+
+    m_lastDir = QFileInfo(path).absolutePath();
+
+    QMessageBox box(this);
+    box.setWindowTitle(tr("Export Report" /* "导出报告" */));
+    box.setIcon(QMessageBox::Information);
+    box.setText(tr("Report saved to:\n%1" /* "报告已保存到：\n%1" */).arg(path));
+    QPushButton* openBtn = box.addButton(tr("Open Location" /* "打开所在位置" */), QMessageBox::ActionRole);
+    box.addButton(QMessageBox::Ok);
+    box.exec();
+
+    if (box.clickedButton() == openBtn) {
+#ifdef Q_OS_WIN
+        QProcess::startDetached("explorer.exe",
+                                QStringList() << "/select," << QDir::toNativeSeparators(path));
+#else
+        QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
+#endif
+    }
+}
+
 // ==================== 进度对话框相关方法 ====================
 
 void Widget::onProgressDialogCanceled()
@@ -1689,6 +2014,7 @@ void Widget::updateActionStates()
 {
     const int total = ui_fileModel ? ui_fileModel->rowCount() : 0;
     const bool hasFiles = total > 0;
+    const QVector<int> selected = selectedSourceRows();
 
     if (ui_clearList) {
         ui_clearList->setEnabled(hasFiles && !m_busy);
@@ -1707,6 +2033,28 @@ void Widget::updateActionStates()
     }
     if (ui_backup) {
         ui_backup->setEnabled(!m_busy);
+    }
+    if (ui_export) {
+        ui_export->setEnabled(hasFiles && !m_busy);
+    }
+
+    // 预览/撤销只针对选中行：没选中就没有明确目标
+    const bool hasSelection = !selected.isEmpty();
+    if (ui_preview) {
+        ui_preview->setEnabled(hasSelection && !m_busy);
+    }
+    if (ui_restore) {
+        // 只对"已转换且有备份"的行有意义，否则按钮点了也没反应
+        bool restorable = false;
+        for (int row : selected) {
+            QStandardItem* statusItem = ui_fileModel->item(row, COL_STATUS);
+            const QString backup = statusItem ? statusItem->data(ROLE_BACKUP).toString() : QString();
+            if (rowStatus(row) == StatusDone && !backup.isEmpty() && QFileInfo::exists(backup)) {
+                restorable = true;
+                break;
+            }
+        }
+        ui_restore->setEnabled(restorable && !m_busy);
     }
 }
 
@@ -1878,6 +2226,12 @@ void Widget::startFileConversion()
     // 备份与否由工具栏上的常驻勾选框决定，不再每次弹窗询问
     const bool needBackup = ui_backup->isChecked();
 
+    // 转换前先评估字符丢失风险：目标编码不支持某些字符时会静默写成 '?'，
+    // 这类损坏事后很难发现，所以在动手前明确告警一次。
+    if (!confirmCharacterLoss(filesToConvert)) {
+        return;
+    }
+
     // 重置进度并开始转换
     resetProgressDialog();
     beginNewJob();
@@ -1905,6 +2259,7 @@ void Widget::startFileConversion()
         FileConvertWorker* worker = new FileConvertWorker(filePath, fromEncoding, toEncoding, needBackup, m_cancelFlag);
         connect(worker, &FileConvertWorker::progressUpdated, this, &Widget::onFileConvertProgress);
         connect(worker, &FileConvertWorker::conversionError, this, &Widget::onFileConvertError);
+        connect(worker, &FileConvertWorker::fileConverted, this, &Widget::onFileConverted);
         connect(worker, &FileConvertWorker::taskFinished, this, &Widget::onConvertTaskFinished);
         m_threadPool->start(worker);
     }

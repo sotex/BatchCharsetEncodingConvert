@@ -28,12 +28,15 @@ signals:
     void conversionCompleted(int successCount, int failCount);
     void conversionError(const QString& filePath, const QString& error);
 
+    // 成功转换后回报实际使用的备份文件（未备份时为空），供界面做"撤销/恢复"
+    void fileConverted(const QString& filePath, const QString& backupPath);
+
     // 无进度可报（被取消）时也会发一次，保证界面计数能收尾
     void taskFinished();
 
 private:
     static QString backupPathFor(const QString& filePath);
-    bool backupFile(const QString& filePath, QString* error);
+    bool backupFile(const QString& filePath, QString* backupPath, QString* error);
     bool convertFile(const QString& filePath,
                      QTextCodec* fromCodec,
                      QTextCodec* toCodec,

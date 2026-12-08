@@ -2,6 +2,7 @@
 #define WIDGET_H
 
 #include "EncodingDetectWorker.hpp"
+#include "ReportWriter.hpp"
 
 #include <QDir>
 #include <QWidget>
@@ -44,6 +45,9 @@ public:
     // 状态列上的附加标记：文件读取失败，重试转换没有意义
     static const int ROLE_UNREADABLE = Qt::UserRole + 1;
 
+    // 状态列上的附加标记：本次转换时写入的备份文件路径（用于撤销）
+    static const int ROLE_BACKUP = Qt::UserRole + 2;
+
     // 行状态，存于 COL_STATUS 的 Qt::UserRole
     enum FileStatus {
         StatusPending = 0,   // 待转换
@@ -84,6 +88,12 @@ private slots:
     void onUniformOutputChanged(int index);
     void onClearList();
     void onSelectionChanged();
+
+    // 第三批：预览 / 还原 / 报告
+    void onPreviewSelected();
+    void onRestoreFromBackup();
+    void onExportReport();
+    void onFileConverted(const QString& filePath, const QString& backupPath);
 
     // 筛选与搜索
     void onFilterChanged();
@@ -162,6 +172,13 @@ private:
 
     void addShortcut(const QKeySequence& key, void (Widget::*slot)());
 
+    // 第三批：把当前表格内容整理成报告行
+    QVector<ReportWriter::Row> collectReportRows() const;
+    QString statusText(int status) const;
+
+    // 转换前扫描待转换行，如有字符无法用目标编码表示则先告警；返回 false 表示用户取消
+    bool confirmCharacterLoss(const QList<QPair<int, QString>>& filesToConvert);
+
 private:
     QTableView*             ui_fileTable;
     QStandardItemModel*     ui_fileModel;
@@ -175,6 +192,9 @@ private:
     QCheckBox*          ui_backup;
     QLineEdit*          ui_search;
     QComboBox*          ui_statusFilter;
+    QPushButton*        ui_preview;              // 转换预览
+    QPushButton*        ui_restore;              // 从备份还原
+    QPushButton*        ui_export;               // 导出 CSV 报告
     QLabel*             ui_statusBar;
 
     QVector<QPair<QString, QString>> m_failures; // 转换失败清单（路径 + 原因）

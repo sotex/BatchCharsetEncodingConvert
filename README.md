@@ -4,17 +4,37 @@
 
 ## 功能特性
 
-- **文件扫描**：支持选择单个或多个文件，也可选择文件夹并按文件类型（23+ 种源码/文本格式）递归筛选
+- **文件来源**：单个/多个文件、按文件类型递归扫描文件夹、直接把文件或文件夹拖进窗口
 - **编码检测**：基于 universalchardet（Mozilla 通用字符集检测引擎）自动识别文件编码，支持 UTF-8、GBK、Big5、Shift_JIS、EUC-KR、ISO-8859 系列等主流编码
-- **批量转换**：将文件从源编码批量转换为目标编码，转换前可选择创建 `.bak` 备份文件
+- **批量转换**：把文件从源编码转换为目标编码，可选保留 `.bak` 备份
+- **转换预览**：转换前可对照查看"当前内容"与"转换后内容"，并提示有多少字符无法用目标编码表示
+- **字符丢失告警**：目标编码无法表示某些字符时（会被写成 `?`），动手前先告警并给出具体例子
+- **撤销转换**：转换后可用备份一键还原，只回退一步，还原后备份即被消耗
+- **CSV 报告**：把列表中的文件名、路径、源/目标编码、状态、失败原因导出为 CSV（带 UTF-8 BOM，Excel 直接可读）
 - **多线程架构**：文件扫描、编码检测、文件转换三个阶段均在 `QThreadPool` 中并行执行，UI 不阻塞
 - **灵活的编码设置**：
   - 逐行编辑：点击表格单元格直接修改单个文件的源编码或输出编码
-  - 批量设置：右键表头「Out Encode」列可统一设置所有文件的输出编码
+  - 批量设置：工具栏「统一设置为...」一次性设置全部文件的输出编码
   - 多选设置：选中多行后右键可批量设置源编码或输出编码
-  - 未知编码处理：转换时遇到无法识别的编码，弹窗让用户手动指定，可勾选「应用到全部」
-- **进度与取消**：每个阶段均显示进度对话框，支持随时取消
-- **右键菜单**：打开文件所在目录、使用记事本打开、移除选中行
+  - 未知编码处理：转换时遇到无法识别的编码，弹窗让用户统一指定，而不是静默跳过
+- **筛选与搜索**：按文件名/路径关键字 + 状态筛选，底部状态栏实时汇总各状态数量
+- **进度与取消**：每个阶段均显示进度对话框，支持随时取消；取消后可直接重跑
+- **界面记忆**：窗口位置、列宽、备份选项、上次输出编码、上次目录与文件类型勾选自动保存
+
+## 快捷键
+
+| 快捷键 | 作用 |
+|--------|------|
+| `Ctrl+O` | 添加文件 |
+| `Ctrl+Shift+O` | 添加文件夹 |
+| `Ctrl+L` | 清空列表 |
+| `Ctrl+Return` | 开始转换 |
+| `Ctrl+P` | 预览选中文件的转换结果 |
+| `Ctrl+Z` | 撤销选中文件的转换（从备份还原） |
+| `Ctrl+E` | 导出 CSV 报告 |
+| `Ctrl+F` | 定位到搜索框 |
+| `Delete` | 移除选中行（表格有焦点时） |
+| `Esc` | 清空筛选（搜索框有焦点时） |
 
 ## 支持的编码
 
@@ -57,13 +77,20 @@ BatchCharsetEncodingConvert/
 ├── BatchCharsetConvert.pro      # Qt 项目文件
 ├── app.ico                      # 应用程序图标
 ├── app.rc                       # Windows 资源文件
+├── translations.qrc             # 翻译资源
+├── translations/
+│   └── zh_CN.ts                 # 中文翻译（构建时由 lrelease 生成 .qm）
 ├── code/
-│   ├── main.cpp                 # 程序入口，设置 Fusion 样式
+│   ├── main.cpp                 # 程序入口，按系统语言加载翻译
 │   ├── Widget.hpp/cpp           # 主窗口，UI 布局与业务调度
 │   ├── FileScanWorker.hpp/cpp   # 文件扫描工作线程（QRunnable）
 │   ├── EncodingDetectWorker.hpp/cpp  # 编码检测工作线程（QRunnable）
 │   ├── FileConvertWorker.hpp/cpp     # 文件转换工作线程（QRunnable）
 │   ├── CharsetDetector.hpp/cpp  # universalchardet 封装，继承 nsUniversalDetector
+│   ├── EncodingNames.hpp/cpp    # 编码名解析、BOM 处理、字符丢失统计
+│   ├── BackupUtil.hpp/cpp       # .bak / .bak.N 备份查找与还原
+│   ├── PreviewDialog.hpp/cpp    # 转换预览对话框
+│   ├── ReportWriter.hpp/cpp     # CSV 报告写出
 │   └── ComboxDelegate.hpp/cpp   # 表格编码下拉框代理
 └── universalchardet/            # universalchardet 字符集检测库源码
     ├── uchardet.h/cpp           # 库入口 API
@@ -84,15 +111,26 @@ BatchCharsetEncodingConvert/
 └──────────────┘     └──────────────────┘     └──────────────────┘
      单线程               多线程并行               多线程并行
      递归遍历             每文件一个任务           每文件一个任务
-     按扩展名过滤         CharsetDetector         QTextStream 读写
-                          (uchardet)              支持备份 .bak
+     按扩展名过滤         CharsetDetector         QSaveFile 原子写
+                          (uchardet)              自动 .bak 备份
 ```
 
-### 线程通信
+### 线程通信与任务生命周期
 
-- Worker 通过 Qt 信号（`progressUpdated`、`scanCompleted`、`resultReady` 等）向主线程回报进度
-- 主线程通过 `QAtomicInt m_cancelFlag` 实现线程安全的取消控制
+- Worker 通过 Qt 信号（`progressUpdated`、`scanCompleted`、`resultReady`、`taskFinished` 等）向主线程回报进度
+- 每个任务持有独立的取消标志 `QSharedPointer<QAtomicInt>`，开始新任务时先把旧标志置位再换新对象，避免"取消后立刻重跑"时旧 worker 被重新唤醒
+- worker 的三条退出路径（成功、失败、取消）都会发出 `taskFinished()`，界面按"已结束任务数"收尾，不依赖已处理文件数——否则取消后计数永远到不了总数，UI 会卡在忙碌态
 - `QProgressDialog` 以 `Qt::WindowModal` 模式显示，支持取消操作
+
+### 数据安全设计
+
+编码转换是破坏性操作，以下几条是有意为之：
+
+- **原子写入**：用 `QSaveFile` 先写临时文件再 `commit()` 替换，中途失败（磁盘满、被中断）原文件不受影响
+- **不改行尾**：只做编码转换，不使用 `QFile::Text`（Windows 下会自动把 CRLF 掰成 LF）
+- **备份不覆盖**：重名时依次使用 `.bak`、`.bak.1`、`.bak.2`……不会覆盖已有备份
+- **编码名必须可解析**：目标编码不被 Qt 支持时直接报错，不静默退回本地编码（那会把文件写成乱码）
+- **字符丢失提前告警**：Qt 在目标编码无法表示某字符时输出 `?` 且不报错，因此在转换前用 `QTextCodec::ConverterState::invalidChars` 统计并提示，避免"转完才发现丢字"
 
 ### 编码检测
 
@@ -100,13 +138,15 @@ BatchCharsetEncodingConvert/
 - `detectFile(QFile&)` — 读取文件内容并返回编码名称字符串
 - `detectData(const QByteArray&)` — 对内存数据执行检测
 
+检测结果仍为 unknown 时，会回退到纯 ASCII / 合法 UTF-8 判定；扩展区字符（代理对）按码点计数，不会被算成两个字符。
+
 ## 构建
 
 ### 环境要求
 
 - Qt 5.15+
 - C++ 编译器（MSVC / MinGW / GCC）
-- qmake
+- qmake、lrelease（随 Qt 提供）
 
 ### 编译步骤
 
@@ -117,17 +157,34 @@ mingw32-make  # Windows MinGW
 nmake         # Windows MSVC
 ```
 
+`.ts` 会在构建时由 `lrelease` 自动编译成 `.qm` 并打进资源，无需手动执行。
+
 或在 Qt Creator 中直接打开 `BatchCharsetConvert.pro` 构建。
+
+### 国际化
+
+界面源字符串为英文，中文翻译放在 `translations/zh_CN.ts`。翻译按系统语言自动加载：仅当系统语言为中文时加载 `zh_CN.qm` 与 Qt 自带的 `qtbase` 翻译。
+
+修改界面文字后需重新提取并编译翻译：
+
+```bash
+lupdate BatchCharsetConvert.pro
+lrelease translations/zh_CN.ts -qm translations/zh_CN.qm
+```
 
 ## 使用说明
 
-1. **添加文件**：点击「选择文件...」添加单个或多个文件，或点击「选择文件夹...」按类型递归扫描目录
-2. **查看编码**：扫描完成后，表格自动显示每个文件的文件名、大小、检测到的编码
+1. **添加文件**：点「添加文件...」选文件，点「添加文件夹...」按类型递归扫描目录，或直接把文件/文件夹拖进窗口
+2. **查看编码**：列表会显示文件名、大小、检测到的源编码、输出编码和状态
 3. **调整编码**：
-   - 双击「Encode」列修改源编码（自动检测不准确时）
-   - 双击「Out Encode」列修改目标编码
-   - 右键表头「Out Encode」列 → 「统一设置输出编码」批量设置
-4. **执行转换**：点击「转换编码...」开始批量转换，转换前会询问是否创建备份
+   - 双击「编码」列修改源编码（自动检测不准确时）
+   - 双击「输出编码」列修改目标编码
+   - 工具栏「统一设置为...」一次性设置全部文件的输出编码
+   - 选中多行后右键可批量设置
+4. **先预览**：选中文件按 `Ctrl+P`，对照「当前内容」和「转换后」，确认不会丢字
+5. **执行转换**：点「开始转换」（`Ctrl+Enter`）。若存在字符丢失风险会先告警；「备份」勾选框决定是否保留 `.bak`
+6. **万一转错**：选中文件点「撤销转换」（`Ctrl+Z`）从备份还原
+7. **留档**：点「导出报告...」（`Ctrl+E`）把本次结果存成 CSV
 
 ## 许可证
 

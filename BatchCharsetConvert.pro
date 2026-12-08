@@ -77,6 +77,10 @@ SOURCES += code/main.cpp \
     code/FileConvertWorker.cpp \
     code/CharsetDetector.cpp \
     code/ComboxDelegate.cpp \
+    code/EncodingNames.cpp \
+    code/BackupUtil.cpp \
+    code/PreviewDialog.cpp \
+    code/ReportWriter.cpp \
     $$UCHARDET_SOURCES
 
 HEADERS += \
@@ -86,6 +90,10 @@ HEADERS += \
     code/FileConvertWorker.hpp \
     code/CharsetDetector.hpp \
     code/ComboxDelegate.hpp \
+    code/EncodingNames.hpp \
+    code/BackupUtil.hpp \
+    code/PreviewDialog.hpp \
+    code/ReportWriter.hpp \
     $$PWD/universalchardet/uchardet.h \
     $$PWD/universalchardet/nsUniversalDetector.h \
     $$PWD/universalchardet/nsCharSetProber.h \

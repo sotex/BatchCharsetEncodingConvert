@@ -1,4 +1,5 @@
 #include "FileConvertWorker.hpp"
+#include "EncodingNames.hpp"
 
 #include <QFile>
 #include <QFileInfo>
@@ -6,44 +7,6 @@
 #include <QTextCodec>
 #include <QTextStream>
 #include <QDebug>
-
-namespace {
-
-/**
- * 解析编码名，并标记是否需要写 BOM。
- * 返回 nullptr 表示该编码不被 Qt 支持 —— 此时必须报错，
- * 不能像旧实现那样静默退回本地编码（会把文件写成乱码）。
- */
-QTextCodec* resolveCodec(const QString& name, bool* withBom)
-{
-    if (withBom) {
-        *withBom = false;
-    }
-
-    const QString upper = name.trimmed().toUpper();
-
-    // "UTF-8 BOM" 不是 QTextCodec 认识的名字，单独处理
-    if (upper == QLatin1String("UTF-8 BOM")) {
-        if (withBom) {
-            *withBom = true;
-        }
-        return QTextCodec::codecForName("UTF-8");
-    }
-
-    if (upper == QLatin1String("GB2312")) {
-        return QTextCodec::codecForName("GBK");
-    }
-    if (upper == QLatin1String("SHIFT_JIS")) {
-        return QTextCodec::codecForName("Shift-JIS");
-    }
-    if (upper == QLatin1String("ASCII")) {
-        return QTextCodec::codecForName("ISO-8859-1");
-    }
-
-    return QTextCodec::codecForName(name.trimmed().toLatin1().constData());
-}
-
-} // namespace
 
 FileConvertWorker::FileConvertWorker(const QString& filePath,
                                        const QString& fromEncoding,
@@ -72,7 +35,7 @@ void FileConvertWorker::run()
 
     // 源编码必须能识别，否则读出来的内容本身就是坏的
     bool fromBom = false;
-    QTextCodec* fromCodec = resolveCodec(m_fromEncoding, &fromBom);
+    QTextCodec* fromCodec = EncodingNames::resolve(m_fromEncoding, &fromBom);
     if (!fromCodec) {
         const QString reason = QString("Unsupported source encoding: %1").arg(m_fromEncoding);
         emit conversionError(m_filePath, reason);
@@ -82,7 +45,7 @@ void FileConvertWorker::run()
     }
 
     bool toBom = false;
-    QTextCodec* toCodec = resolveCodec(m_toEncoding, &toBom);
+    QTextCodec* toCodec = EncodingNames::resolve(m_toEncoding, &toBom);
     if (!toCodec) {
         const QString reason = QString("Unsupported target encoding: %1").arg(m_toEncoding);
         emit conversionError(m_filePath, reason);
@@ -92,9 +55,10 @@ void FileConvertWorker::run()
     }
 
     // 备份
+    QString backupPath;
     if (m_createBackup) {
         QString backupError;
-        if (!backupFile(m_filePath, &backupError)) {
+        if (!backupFile(m_filePath, &backupPath, &backupError)) {
             emit conversionError(m_filePath, "Backup failed: " + backupError);
             emit progressUpdated(0, 1, m_filePath);
             emit taskFinished();
@@ -110,6 +74,7 @@ void FileConvertWorker::run()
     // 转换
     QString error;
     if (convertFile(m_filePath, fromCodec, toCodec, toBom, &error)) {
+        emit fileConverted(m_filePath, backupPath);
         emit progressUpdated(1, 0, m_filePath);
     }
     else {
@@ -136,20 +101,23 @@ QString FileConvertWorker::backupPathFor(const QString& filePath)
     return QString();
 }
 
-bool FileConvertWorker::backupFile(const QString& filePath, QString* error)
+bool FileConvertWorker::backupFile(const QString& filePath, QString* backupPath, QString* error)
 {
-    const QString backupPath = backupPathFor(filePath);
-    if (backupPath.isEmpty()) {
+    const QString target = backupPathFor(filePath);
+    if (target.isEmpty()) {
         if (error) {
             *error = "too many existing backups";
         }
         return false;
     }
-    if (!QFile::copy(filePath, backupPath)) {
+    if (!QFile::copy(filePath, target)) {
         if (error) {
-            *error = QString("cannot copy to %1").arg(backupPath);
+            *error = QString("cannot copy to %1").arg(target);
         }
         return false;
+    }
+    if (backupPath) {
+        *backupPath = target;
     }
     return true;
 }

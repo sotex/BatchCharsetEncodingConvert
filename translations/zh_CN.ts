@@ -2,14 +2,62 @@
 <!DOCTYPE TS>
 <TS version="2.1" language="zh_CN">
 <context>
+    <name>PreviewDialog</name>
+    <message>
+        <source>Conversion Preview</source>
+        <translation>转换预览</translation>
+    </message>
+    <message>
+        <source>%1  ·  %2  →  %3</source>
+        <translation>%1  ·  %2  →  %3</translation>
+    </message>
+    <message>
+        <source>Decoded with the source encoding.</source>
+        <translation>按源编码解码后的内容。</translation>
+    </message>
+    <message>
+        <source>What will be written, read back with the target encoding.</source>
+        <translation>实际写入后按目标编码读回的内容。</translation>
+    </message>
+    <message>
+        <source>Current Content</source>
+        <translation>当前内容</translation>
+    </message>
+    <message>
+        <source>After Conversion</source>
+        <translation>转换后</translation>
+    </message>
+    <message>
+        <source>Unsupported source encoding: %1</source>
+        <translation>不支持的源编码：%1</translation>
+    </message>
+    <message>
+        <source>Unsupported target encoding: %1</source>
+        <translation>不支持的目标编码：%1</translation>
+    </message>
+    <message>
+        <source>Preview shows the first %1 KB of a %2 KB file.</source>
+        <translation>仅预览前 %1 KB（文件共 %2 KB）。</translation>
+    </message>
+    <message>
+        <source>Warning: %1 character(s) cannot be represented in %2 and will be written as &apos;?&apos;.</source>
+        <translation>警告：有 %1 个字符无法用 %2 表示，会被写成 '?'。</translation>
+    </message>
+    <message>
+        <source>Examples: %1</source>
+        <translation>例如：%1</translation>
+    </message>
+    <message>
+        <source>All characters can be represented in the target encoding.</source>
+        <translation>所有字符都能用目标编码表示。</translation>
+    </message>
+</context>
+<context>
     <name>Widget</name>
     <message>
         <source>Batch Charset Encoding Conversion</source>
         <translation>批量字符集编码转换</translation>
     </message>
-    
-    
-    
     <message>
         <source>Exit</source>
         <translation>退出</translation>
@@ -178,7 +226,6 @@
         <source>Open Location</source>
         <translation>打开所在位置</translation>
     </message>
-    
     <message>
         <source>Remove</source>
         <translation>移除</translation>
@@ -191,10 +238,6 @@
         <source>Please select file encoding:</source>
         <translation>请选择文件编码：</translation>
     </message>
-    
-    
-    
-    
     <message>
         <source>Scanning: %1</source>
         <translation>正在扫描：%1</translation>
@@ -223,8 +266,6 @@
         <source>Converting: %1</source>
         <translation>正在转换：%1</translation>
     </message>
-    
-    
     <message>
         <source>Failed: %1 file(s)</source>
         <translation>失败：%1 个文件</translation>
@@ -245,13 +286,10 @@
         <source>Starting detection...</source>
         <translation>开始检测...</translation>
     </message>
-    
     <message>
         <source>No files need to be converted.</source>
         <translation>没有需要转换的文件。</translation>
     </message>
-    
-    
     <message>
         <source>Converting Files</source>
         <translation>正在转换文件</translation>
@@ -264,17 +302,14 @@
         <source>Add Files...</source>
         <translation>添加文件...</translation>
     </message>
-    
     <message>
         <source>Add Folder...</source>
         <translation>添加文件夹...</translation>
     </message>
-    
     <message>
         <source>Clear List</source>
         <translation>清空列表</translation>
     </message>
-    
     <message>
         <source>Output:</source>
         <translation>统一输出：</translation>
@@ -291,7 +326,6 @@
         <source>Convert Now</source>
         <translation>开始转换</translation>
     </message>
-    
     <message>
         <source>Select Files</source>
         <translation>选择文件</translation>
@@ -479,6 +513,110 @@ Select their source encoding to include them:</source>
     <message>
         <source>Shown: %1</source>
         <translation>显示 %1</translation>
+    </message>
+    <message>
+        <source>Preview...</source>
+        <translation>预览...</translation>
+    </message>
+    <message>
+        <source>Check the result of the selected file before converting (Ctrl+P)</source>
+        <translation>转换前先查看选中文件的结果（Ctrl+P）</translation>
+    </message>
+    <message>
+        <source>Undo Conversion</source>
+        <translation>撤销转换</translation>
+    </message>
+    <message>
+        <source>Restore the selected files from their .bak backup</source>
+        <translation>用 .bak 备份还原选中的文件</translation>
+    </message>
+    <message>
+        <source>Export Report...</source>
+        <translation>导出报告...</translation>
+    </message>
+    <message>
+        <source>Save the current list with encodings and results as a CSV file</source>
+        <translation>把当前列表的编码与结果另存为 CSV 文件</translation>
+    </message>
+    <message>
+        <source>Preview Conversion</source>
+        <translation>预览转换结果</translation>
+    </message>
+    <message>
+        <source>Preview</source>
+        <translation>预览</translation>
+    </message>
+    <message>
+        <source>The source encoding is unknown. Set it before previewing.</source>
+        <translation>源编码未知，请先指定源编码。</translation>
+    </message>
+    <message>
+        <source>None of the selected files has a usable backup.</source>
+        <translation>选中的文件都没有可用的备份。</translation>
+    </message>
+    <message>
+        <source>Restore %1 file(s) from backup?
+This overwrites the current content and deletes the backup.</source>
+        <translation>用备份还原 %1 个文件？
+这会覆盖当前内容并删除该备份。</translation>
+    </message>
+    <message>
+        <source>Restored %1 file(s) from backup.</source>
+        <translation>已从备份还原 %1 个文件。</translation>
+    </message>
+    <message>
+        <source>Restored %1 file(s), %2 failed:</source>
+        <translation>已还原 %1 个，%2 个失败：</translation>
+    </message>
+    <message>
+        <source>Backup: %1</source>
+        <translation>备份：%1</translation>
+    </message>
+    <message>
+        <source>%1: %2 character(s)</source>
+        <translation>%1：%2 个字符</translation>
+    </message>
+    <message>
+        <source>%1 of %2 checked file(s) contain characters that cannot be represented in the target encoding.
+They will be written as &apos;?&apos; and cannot be undone unless you keep a backup.</source>
+        <translation>抽查的 %2 个文件中有 %1 个含有目标编码无法表示的字符。
+这些字符会被写成 '?'，若不保留备份将无法恢复。</translation>
+    </message>
+    <message>
+        <source>(Only the first %1 file(s) were checked.)</source>
+        <translation>（仅检查了前 %1 个文件。）</translation>
+    </message>
+    <message>
+        <source>Backup is currently disabled.</source>
+        <translation>当前未启用备份。</translation>
+    </message>
+    <message>
+        <source>Continue anyway?</source>
+        <translation>仍要继续吗？</translation>
+    </message>
+    <message>
+        <source>Possible Character Loss</source>
+        <translation>可能存在字符丢失</translation>
+    </message>
+    <message>
+        <source>Export Report</source>
+        <translation>导出报告</translation>
+    </message>
+    <message>
+        <source>CSV Files (*.csv)</source>
+        <translation>CSV 文件 (*.csv)</translation>
+    </message>
+    <message>
+        <source>Cannot write the report:
+%1</source>
+        <translation>无法写入报告：
+%1</translation>
+    </message>
+    <message>
+        <source>Report saved to:
+%1</source>
+        <translation>报告已保存到：
+%1</translation>
     </message>
 </context>
 </TS>
