@@ -8,10 +8,14 @@
 #include <QThreadPool>
 #include <QAtomicInt>
 #include <QProgressDialog>
+#include <QVector>
+#include <QPair>
 
 class QTableView;
 class QStandardItemModel;
 class QPushButton;
+class QComboBox;
+class QLabel;
 class QMenu;
 
 class Widget : public QWidget
@@ -19,7 +23,22 @@ class Widget : public QWidget
     Q_OBJECT
 
 public:
-    static const int COL_FULLPATH = 4;  // 隐藏的完整路径列
+    // 列索引
+    static const int COL_NAME       = 0;  // 文件名
+    static const int COL_SIZE       = 1;  // 大小
+    static const int COL_ENCODE     = 2;  // 源编码
+    static const int COL_OUT_ENCODE = 3;  // 输出编码
+    static const int COL_STATUS     = 4;  // 状态
+    static const int COL_FULLPATH   = 5;  // 隐藏的完整路径列
+
+    // 行状态，存于 COL_STATUS 的 Qt::UserRole
+    enum FileStatus {
+        StatusPending = 0,   // 待转换
+        StatusSkipped,       // 无需转换
+        StatusDone,          // 已转换
+        StatusFailed,        // 失败
+        StatusUnknown        // 编码未知
+    };
 
 public:
     Widget(QWidget* parent = 0);
@@ -38,7 +57,12 @@ private slots:
     void onSetSelectedOutEncode();
     void onOpenFileLocation();
     void onOpenWithNotepad();
+    void onCopyFilePath();
     void onRemoveSelected();
+
+    void onUniformOutputChanged(int index);
+    void onClearList();
+    void onSelectionChanged();
 
     // 文件扫描相关的槽
     void onFileScanProgress(int currentCount, const QString& currentFile);
@@ -60,10 +84,18 @@ private slots:
 private:
     void addToFileModel(QStringList filenames);
     void initFileTable();
+    void initToolBar();
     void scanFilesRecursively(QDir dir, const QStringList& extensions, QStringList& fileList);
-    QString selectUnknownEncodingDialog(const QString& fileName, bool& applyToAll);
-    bool convertFile(const QString& filePath, const QString& fromEncoding, const QString& toEncoding, bool createBackup);
-    bool backupFile(const QString& filePath);
+    QString askUnknownEncoding(int count);
+
+    QString formatSize(qint64 bytes) const;
+    QString uniformOutputEncoding() const;
+    int     rowStatus(int row) const;
+    void    setRowStatus(int row, int status);
+    void    applyUniformOutput(const QString& encoding);
+    void    recordFailure(const QString& filePath, const QString& reason);
+    QString failureReport() const;
+    bool    isDuplicatePath(const QString& filePath) const;
 
     // 多线程任务方法
     void startFileScanning(const QString& dirPath, const QStringList& extensions);
@@ -75,17 +107,26 @@ private:
     void hideProgressDialog();
     void updateProgressDialog(int value, int maximum, const QString& status);
     void resetProgressDialog();
+    void updateStatusBar();
+    void updateActionStates();
+    void setUiBusy(bool busy);
 
 private:
     QTableView*         ui_fileTable;
     QStandardItemModel* ui_fileModel;
     QPushButton*        ui_fileSelect;
     QPushButton*        ui_dirSelect;
+    QPushButton*        ui_clearList;
     QPushButton*        ui_ConvertTo;
     QPushButton*        ui_Exit;
+    QComboBox*          ui_uniformOut;
+    QLabel*             ui_statusBar;
     QMenu*              m_contextMenu;
     QString             m_unknownEncoding;       // 全局未知编码设置
     bool                m_applyToAllUnknown;     // 是否应用到全部未知编码文件
+
+    QVector<QPair<QString, QString>> m_failures; // 转换失败清单（路径 + 原因）
+    bool                m_busy;
 
     // 多线程相关成员
     QThreadPool*        m_threadPool;

@@ -4,8 +4,9 @@
 #include <QFile>
 #include <QDebug>
 
-EncodingDetectWorker::EncodingDetectWorker(const QString& filePath)
+EncodingDetectWorker::EncodingDetectWorker(const QString& filePath, QAtomicInt* cancelFlag)
     : m_filePath(filePath)
+    , m_cancelFlag(cancelFlag)
 {
     setAutoDelete(true);
 }
@@ -16,6 +17,11 @@ EncodingDetectWorker::~EncodingDetectWorker()
 
 void EncodingDetectWorker::run()
 {
+    // 已取消则直接返回，不再读文件
+    if (m_cancelFlag && m_cancelFlag->loadRelaxed() != 0) {
+        return;
+    }
+
     QFile file(m_filePath);
 
     if (!file.open(QFile::ReadOnly)) {
@@ -32,6 +38,11 @@ void EncodingDetectWorker::run()
     }
     catch (const std::exception& e) {
         emit errorOccurred(m_filePath, QString("Detection failed: %1").arg(e.what()));
+        return;
+    }
+
+    // 检测耗时可能较长，结束后再检查一次是否被取消
+    if (m_cancelFlag && m_cancelFlag->loadRelaxed() != 0) {
         return;
     }
 

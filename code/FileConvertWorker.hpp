@@ -6,6 +6,8 @@
 #include <QRunnable>
 #include <QAtomicInt>
 
+class QTextCodec;
+
 class FileConvertWorker : public QObject, public QRunnable
 {
     Q_OBJECT
@@ -26,8 +28,13 @@ signals:
     void conversionError(const QString& filePath, const QString& error);
 
 private:
-    bool backupFile(const QString& filePath);
-    bool convertFile(const QString& filePath, const QString& fromEncoding, const QString& toEncoding);
+    static QString backupPathFor(const QString& filePath);
+    bool backupFile(const QString& filePath, QString* error);
+    bool convertFile(const QString& filePath,
+                     QTextCodec* fromCodec,
+                     QTextCodec* toCodec,
+                     bool writeBom,
+                     QString* error);
 
 private:
     QString        m_filePath;

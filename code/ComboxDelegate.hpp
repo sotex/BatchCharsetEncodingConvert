@@ -8,8 +8,8 @@
 class ComboxDelegate:public QStyledItemDelegate{
     bool m_out_mode;
 public:
-    ComboxDelegate(bool out = false)
-        :m_out_mode(out){}
+    explicit ComboxDelegate(QObject* parent = nullptr, bool out = false)
+        :QStyledItemDelegate(parent), m_out_mode(out){}
 
     // 创建你编辑时候的控件
     // 返回一个组件。该组件会被作为用户编辑数据时所使用的编辑器，从模型中接受数据，返回用户修改的数据。
