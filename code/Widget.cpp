@@ -8,6 +8,7 @@
 #include "EncodingNames.hpp"
 #include "PreviewDialog.hpp"
 #include "ReportWriter.hpp"
+#include "CharLossScanner.hpp"
 
 #include <QHeaderView>
 #include <QStandardItemModel>
@@ -159,6 +160,10 @@ Widget::Widget(QWidget* parent)
     , m_conversionSuccessCount(0)
     , m_conversionFailCount(0)
     , m_finishedTaskCount(0)
+    , m_jobEpoch(0)
+    , m_rowIndexValid(false)
+    , m_lossScanFlag(QSharedPointer<QAtomicInt>::create(0))
+    , m_lastEtaUpdateMs(0)
 {
     this->setWindowTitle(tr("Batch Charset Encoding Conversion" /* "批量字符集编码转换" */));
     this->setMinimumSize(760, 460);
@@ -179,6 +184,7 @@ Widget::Widget(QWidget* parent)
     // 底部状态栏
     ui_statusBar = new QLabel(this);
     ui_statusBar->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    ui_statusBar->setToolTip(tr("Double-click a file name to open it with the default app." /* "双击文件名可用默认程序打开。" */));
 
     QVBoxLayout* layout = new QVBoxLayout(this);
     layout->setContentsMargins(8, 8, 8, 8);
@@ -258,6 +264,18 @@ void Widget::initFileTable()
     // 数据行右键菜单
     ui_fileTable->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(ui_fileTable, &QTableView::customContextMenuRequested, this, &Widget::onTableContextMenu);
+
+    // 双击文件名直接用默认程序打开：比先右键再选菜单快得多
+    connect(ui_fileTable, &QTableView::doubleClicked, this, [this](const QModelIndex& index) {
+        if (!index.isValid() || index.column() != COL_NAME) {
+            return;
+        }
+        const QModelIndex source = ui_proxyModel->mapToSource(index);
+        QStandardItem* pathItem = ui_fileModel->item(source.row(), COL_FULLPATH);
+        if (pathItem) {
+            QDesktopServices::openUrl(QUrl::fromLocalFile(pathItem->text()));
+        }
+    });
 
     // 隐藏完整路径列
     ui_fileTable->setColumnHidden(COL_FULLPATH, true);
@@ -477,7 +495,29 @@ void Widget::saveSettings()
 
 void Widget::closeEvent(QCloseEvent* event)
 {
+    // 转换/检测进行中直接关窗口，QThreadPool 析构会等所有任务跑完，
+    // 表现就是"点了关闭，程序卡住不退出"。这里先取消并丢弃排队任务。
+    if (m_busy) {
+        const auto reply = QMessageBox::question(
+            this, tr("Exit" /* "退出" */),
+            tr("A conversion or scan is still running. Stop it and exit?" /* "仍有转换或扫描在进行。要停止并退出吗？" */),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (reply != QMessageBox::Yes) {
+            event->ignore();
+            return;
+        }
+    }
+
     saveSettings();
+
+    if (m_lossScanFlag) { m_lossScanFlag->storeRelaxed(1); }
+    if (m_cancelFlag) { m_cancelFlag->storeRelaxed(1); }
+    if (m_threadPool) {
+        // 还没开始的任务直接丢掉，正在跑的任务看到取消标志会很快返回
+        m_threadPool->clear();
+        m_threadPool->waitForDone(3000);
+    }
+
     QWidget::closeEvent(event);
 }
 
@@ -669,6 +709,7 @@ void Widget::removeSourceRows(QVector<int> rows)
             ui_fileModel->removeRow(row);
         }
     }
+    invalidateRowIndex();
     refreshFilterView();
     updateActionStates();
 }
@@ -860,14 +901,39 @@ void Widget::convertToSlot()
 
 bool Widget::isDuplicatePath(const QString& filePath) const
 {
-    const QString key = normalizedPath(filePath);
-    for (int row = 0; row < ui_fileModel->rowCount(); ++row) {
+    // 去重与转换进度回查共用同一份索引：原来每加一个文件都扫全表，
+    // 拖入上千个文件时是 O(n²)，在这里变成一次 O(n) 建表 + O(1) 查询。
+    if (!m_rowIndexValid) {
+        rebuildRowIndex();
+    }
+    return m_rowIndex.contains(normalizedPath(filePath));
+}
+
+void Widget::rebuildRowIndex() const
+{
+    m_rowIndex.clear();
+    const int count = ui_fileModel ? ui_fileModel->rowCount() : 0;
+    for (int row = 0; row < count; ++row) {
         QStandardItem* item = ui_fileModel->item(row, COL_FULLPATH);
-        if (item && normalizedPath(item->text()) == key) {
-            return true;
+        if (item) {
+            // 同一个路径理论上不会出现两次（入列时已去重），保留先出现的行
+            m_rowIndex.insert(normalizedPath(item->text()), row);
         }
     }
-    return false;
+    m_rowIndexValid = true;
+}
+
+void Widget::invalidateRowIndex()
+{
+    m_rowIndexValid = false;
+}
+
+int Widget::rowForPath(const QString& filePath) const
+{
+    if (!m_rowIndexValid) {
+        rebuildRowIndex();
+    }
+    return m_rowIndex.value(normalizedPath(filePath), -1);
 }
 
 QString Widget::formatSize(qint64 bytes) const
@@ -988,6 +1054,7 @@ void Widget::onClearList()
         return;
     }
     ui_fileModel->removeRows(0, ui_fileModel->rowCount());
+    invalidateRowIndex();
     m_failures.clear();
     updateStatusBar();
     updateActionStates();
@@ -1450,21 +1517,26 @@ void Widget::onEncodingDetected(const FileEncodingResult& result)
     QList<QStandardItem*> items;
     items.append(new QStandardItem(QFileInfo(result.filePath).fileName()));
     items.back()->setToolTip(result.filePath);
+    items.back()->setEditable(false);
 
     items.append(new QStandardItem(formatSize(result.fileSize)));
     items[1]->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    items[1]->setEditable(false);
 
     items.append(new QStandardItem(unknown ? tr("Unknown" /* "未知" */) : result.encoding));
     items.append(new QStandardItem(outEncode));
 
     QStandardItem* statusItem = new QStandardItem();
     statusItem->setTextAlignment(Qt::AlignCenter);
+    statusItem->setEditable(false);
     items.append(statusItem);
 
     items.append(new QStandardItem(result.filePath));
+    items.back()->setEditable(false);
 
     ui_fileModel->appendRow(items);
     const int row = ui_fileModel->rowCount() - 1;
+    invalidateRowIndex();
 
     if (unknown) {
         setRowStatus(row, StatusUnknown);
@@ -1495,19 +1567,24 @@ void Widget::onEncodingDetectError(const QString& filePath, const QString& error
     QList<QStandardItem*> items;
     items.append(new QStandardItem(QFileInfo(filePath).fileName()));
     items.back()->setToolTip(filePath);
+    items.back()->setEditable(false);
     items.append(new QStandardItem("-"));
     items[1]->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    items[1]->setEditable(false);
     items.append(new QStandardItem(tr("Unreadable" /* "无法读取" */)));
     items.append(new QStandardItem(outEncode));
 
     QStandardItem* statusItem = new QStandardItem();
     statusItem->setTextAlignment(Qt::AlignCenter);
+    statusItem->setEditable(false);
     statusItem->setData(true, ROLE_UNREADABLE);
     items.append(statusItem);
     items.append(new QStandardItem(filePath));
+    items.back()->setEditable(false);
 
     ui_fileModel->appendRow(items);
     const int row = ui_fileModel->rowCount() - 1;
+    invalidateRowIndex();
     setRowStatus(row, StatusFailed);
     recordFailure(filePath, error);
 
@@ -1547,25 +1624,23 @@ void Widget::onFileConvertProgress(int successCount, int failCount, const QStrin
     m_conversionSuccessCount += successCount;
     m_conversionFailCount += failCount;
 
-    // 标记当前文件对应行的状态
-    for (int row = 0; row < ui_fileModel->rowCount(); ++row) {
-        QStandardItem* pathItem = ui_fileModel->item(row, COL_FULLPATH);
-        if (!pathItem || pathItem->text() != currentFile) {
-            continue;
-        }
+    // 按路径直接定位行；原来每个文件都线性扫全表，上千文件时是 O(n²)
+    const int row = rowForPath(currentFile);
+    if (row >= 0) {
         if (successCount > 0) {
             setRowStatus(row, StatusDone);
         }
         else if (failCount > 0) {
             setRowStatus(row, StatusFailed);
         }
-        break;
     }
 
     if (m_progressDialog) {
-        updateProgressDialog(m_conversionSuccessCount + m_conversionFailCount,
+        const int done = m_conversionSuccessCount + m_conversionFailCount;
+        updateProgressDialog(done,
                              m_totalFilesToProcess,
                              tr("Converting: %1" /* "正在转换：%1" */).arg(QFileInfo(currentFile).fileName()));
+        updateProgressEta(done, m_totalFilesToProcess);
     }
 }
 
@@ -1635,16 +1710,13 @@ void Widget::onFileConvertError(const QString& filePath, const QString& error)
 void Widget::onFileConverted(const QString& filePath, const QString& backupPath)
 {
     // 记下本次实际写入的备份路径，撤销时直接用它，不必再猜 .bak 序号
-    for (int row = 0; row < ui_fileModel->rowCount(); ++row) {
-        QStandardItem* pathItem = ui_fileModel->item(row, COL_FULLPATH);
-        if (!pathItem || pathItem->text() != filePath) {
-            continue;
-        }
-        QStandardItem* statusItem = ui_fileModel->item(row, COL_STATUS);
-        if (statusItem) {
-            statusItem->setData(backupPath, ROLE_BACKUP);
-        }
-        break;
+    const int row = rowForPath(filePath);
+    if (row < 0) {
+        return;
+    }
+    QStandardItem* statusItem = ui_fileModel->item(row, COL_STATUS);
+    if (statusItem) {
+        statusItem->setData(backupPath, ROLE_BACKUP);
     }
 }
 
@@ -1814,54 +1886,100 @@ QVector<ReportWriter::Row> Widget::collectReportRows() const
     return rows;
 }
 
-bool Widget::confirmCharacterLoss(const QList<QPair<int, QString>>& filesToConvert)
+void Widget::startCharacterLossScan(const QList<QPair<int, QString>>& filesToConvert)
 {
-    // 逐文件读一遍源内容，统计无法映射到目标编码的字符。
-    // 文件多时只看前面一段，够判断兼容性即可。
-    const int kSampleFiles = 50;
-    QStringList samples;
-    int affectedFiles = 0;
-    int totalLost = 0;
+    m_pendingConvert = filesToConvert;
+    m_lossSamples.clear();
 
-    int checked = 0;
+    // 预检自己一个取消标志：用户取消预检不应该让随后的转换也被判为已取消
+    m_lossScanFlag = QSharedPointer<QAtomicInt>::create(0);
+
+    QVector<CharLossScanner::Item> items;
+    items.reserve(filesToConvert.size());
     for (const auto& pair : filesToConvert) {
-        if (checked >= kSampleFiles) {
-            break;
-        }
-        const int row = pair.first;
-        const QString filePath = pair.second;
-
-        QStandardItem* fromItem = ui_fileModel->item(row, COL_ENCODE);
-        QStandardItem* toItem   = ui_fileModel->item(row, COL_OUT_ENCODE);
+        QStandardItem* fromItem = ui_fileModel->item(pair.first, COL_ENCODE);
+        QStandardItem* toItem   = ui_fileModel->item(pair.first, COL_OUT_ENCODE);
         if (!fromItem || !toItem) {
             continue;
         }
-
-        ++checked;
-        const QString lost = PreviewDialog::inspect(filePath, fromItem->text(), toItem->text());
-        if (lost.isEmpty()) {
-            continue;
-        }
-
-        ++affectedFiles;
-        totalLost += lost.toInt();
-        if (samples.size() < 10) {
-            samples.append(tr("%1: %2 character(s)" /* "%1：%2 个字符" */)
-                               .arg(QFileInfo(filePath).fileName(), lost));
-        }
+        CharLossScanner::Item item;
+        item.filePath     = pair.second;
+        item.fromEncoding = fromItem->text();
+        item.toEncoding   = toItem->text();
+        items.append(item);
     }
 
-    if (affectedFiles == 0) {
-        return true;
+    // 文件多时只抽查前若干个：预检是为了"提前发现有问题"，不是精确审计
+    const int kSampleFiles = 50;
+    CharLossScanner* scanner = new CharLossScanner(items, kSampleFiles, m_lossScanFlag);
+    connect(scanner, &CharLossScanner::progress, this, &Widget::onLossScanProgress);
+    connect(scanner, &CharLossScanner::fileAffected, this, &Widget::onLossScanFileAffected);
+    connect(scanner, &CharLossScanner::scanFinished, this, &Widget::onLossScanFinished);
+
+    showProgressDialog(tr("Checking for Character Loss" /* "正在检查字符丢失" */));
+    m_jobTimer.start();
+    m_lastEtaUpdateMs = 0;
+    if (m_progressDialog) {
+        m_progressDialog->setRange(0, qMin(kSampleFiles, items.size()));
+        m_progressDialog->setValue(0);
+        m_progressDialog->setStatus(tr("Checking files..." /* "正在检查文件..." */));
     }
 
-    QString message = tr("%1 of %2 checked file(s) contain characters that cannot be represented in the target encoding.\nThey will be written as '?' and cannot be undone unless you keep a backup." /* "抽查的 %2 个文件中有 %1 个含有目标编码无法表示的字符。\n这些字符会被写成 '?'，若不保留备份将无法恢复。" */)
-                          .arg(affectedFiles)
-                          .arg(checked);
+    m_threadPool->start(scanner);
+}
+
+void Widget::onLossScanProgress(int done, int total, const QString& currentFile)
+{
+    if (!m_progressDialog) {
+        return;
+    }
+    updateProgressDialog(done, total,
+                         tr("Checking: %1" /* "正在检查：%1" */).arg(QFileInfo(currentFile).fileName()));
+    updateProgressEta(done, total);
+}
+
+void Widget::onLossScanFileAffected(const QString& filePath, int lostCount)
+{
+    if (m_lossSamples.size() < 10) {
+        m_lossSamples.append(qMakePair(QFileInfo(filePath).fileName(), lostCount));
+    }
+}
+
+void Widget::onLossScanFinished(int checked, int affected, int totalLost, int skipped, bool cancelled)
+{
+    hideProgressDialog();
+
+    if (cancelled) {
+        // 取消后必须解除忙碌态，否则按钮永久灰掉、表格也一直不可编辑
+        m_pendingConvert.clear();
+        setUiBusy(false);
+        return;
+    }
+
+    if (affected == 0) {
+        // 没发现问题就直接进入转换，不打扰用户。
+        // 走 beginConversion 而不是先 setUiBusy(false)：后者会让界面闪一下空闲态。
+        const QList<QPair<int, QString>> pending = m_pendingConvert;
+        m_pendingConvert.clear();
+        beginConversion(pending);
+        return;
+    }
+
+    QStringList samples;
+    for (const auto& sample : m_lossSamples) {
+        samples.append(tr("%1: %2 character(s)" /* "%1：%2 个字符" */)
+                           .arg(sample.first)
+                           .arg(sample.second));
+    }
+
+    QString message =
+        tr("%1 of %2 checked file(s) contain %3 character(s) that cannot be represented in the target encoding.\nThey will be written as '?' and cannot be undone unless you keep a backup." /* "抽查的 %2 个文件中有 %1 个含有目标编码无法表示的字符（共 %3 个）。\n这些字符会被写成 '?'，若不保留备份将无法恢复。" */)
+            .arg(affected)
+            .arg(checked)
+            .arg(totalLost);
     message += "\n\n" + samples.join("\n");
-    if (filesToConvert.size() > kSampleFiles) {
-        message += "\n" + tr("(Only the first %1 file(s) were checked.)" /* "（仅检查了前 %1 个文件。）" */)
-                               .arg(kSampleFiles);
+    if (skipped > 0) {
+        message += "\n" + tr("(%1 file(s) were not checked.)" /* "（另有 %1 个文件未检查。）" */).arg(skipped);
     }
     if (!ui_backup->isChecked()) {
         message += "\n\n" + tr("Backup is currently disabled." /* "当前未启用备份。" */);
@@ -1872,7 +1990,16 @@ bool Widget::confirmCharacterLoss(const QList<QPair<int, QString>>& filesToConve
         this, tr("Possible Character Loss" /* "可能存在字符丢失" */),
         message,
         QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    return reply == QMessageBox::Yes;
+
+    if (reply == QMessageBox::Yes) {
+        const QList<QPair<int, QString>> pending = m_pendingConvert;
+        m_pendingConvert.clear();
+        beginConversion(pending);
+    }
+    else {
+        m_pendingConvert.clear();
+        setUiBusy(false);
+    }
 }
 
 void Widget::onExportReport()
@@ -1922,24 +2049,26 @@ void Widget::onExportReport()
 
 void Widget::onProgressDialogCanceled()
 {
+    // 预检与转换各有独立标志：取消当前阶段不应把下一阶段也判成已取消
+    if (m_lossScanFlag) { m_lossScanFlag->storeRelaxed(1); }
     if (m_cancelFlag) { m_cancelFlag->storeRelaxed(1); }
 }
 
 void Widget::showProgressDialog(const QString& title)
 {
     if (!m_progressDialog) {
-        m_progressDialog = new QProgressDialog(this);
-        m_progressDialog->setWindowModality(Qt::WindowModal);
-        m_progressDialog->setCancelButtonText(tr("Cancel" /* "取消" */));
-        m_progressDialog->setMinimumDuration(0);
-        m_progressDialog->setRange(0, 0);  // 初始设置为无限模式
-        connect(m_progressDialog, &QProgressDialog::canceled, this, &Widget::onProgressDialogCanceled);
+        m_progressDialog = new ProgressDialog(this);
+        connect(m_progressDialog, &ProgressDialog::canceled, this, &Widget::onProgressDialogCanceled);
     }
 
-    m_progressDialog->setWindowTitle(title);
-    m_progressDialog->setLabelText(QString());
-    m_progressDialog->setValue(0);
+    m_progressDialog->reset();
+    m_progressDialog->setTitle(title);
     m_progressDialog->show();
+    // 这里**不能**调用 processEvents()。
+    // 它会把"预检/转换已完成"这类排队信号当场派发，于是后续的告警框、
+    // 甚至整批转换都会嵌套在"启动任务"这次调用里执行 ——
+    // 表现为点一下"开始转换"要卡好几秒才返回，且流程可重入。
+    // 拉起任务全是异步的，事件循环很快就会跑到这一帧，对话框自然会画出来。
 }
 
 void Widget::hideProgressDialog()
@@ -1954,8 +2083,45 @@ void Widget::updateProgressDialog(int value, int maximum, const QString& status)
     if (m_progressDialog) {
         m_progressDialog->setRange(0, maximum);
         m_progressDialog->setValue(value);
-        m_progressDialog->setLabelText(status);
+        m_progressDialog->setStatus(status);
     }
+}
+
+QString Widget::formatDuration(qint64 milliseconds) const
+{
+    if (milliseconds < 0) {
+        return QString();
+    }
+    const qint64 totalSeconds = milliseconds / 1000;
+    if (totalSeconds < 60) {
+        return tr("%1s" /* "%1 秒" */).arg(totalSeconds);
+    }
+    const qint64 minutes = totalSeconds / 60;
+    const qint64 seconds = totalSeconds % 60;
+    return tr("%1m %2s" /* "%1 分 %2 秒" */).arg(minutes).arg(seconds);
+}
+
+void Widget::updateProgressEta(int value, int maximum)
+{
+    if (!m_progressDialog || value <= 0 || maximum <= 0 || value >= maximum) {
+        return;
+    }
+    if (!m_jobTimer.isValid()) {
+        return;
+    }
+
+    // 限流：一个大目录上千文件时，每完成一个文件就改一次标签会导致界面抖动
+    const qint64 elapsed = m_jobTimer.elapsed();
+    if (elapsed - m_lastEtaUpdateMs < 400) {
+        return;
+    }
+    m_lastEtaUpdateMs = elapsed;
+
+    const qint64 remaining = elapsed * (maximum - value) / value;
+    // 单独一行显示耗时，不覆盖主状态文本
+    m_progressDialog->setDetail(
+        tr("Elapsed %1 · about %2 left" /* "已用 %1 · 剩余约 %2" */)
+            .arg(formatDuration(elapsed), formatDuration(remaining)));
 }
 
 void Widget::resetProgressDialog()
@@ -2122,8 +2288,9 @@ void Widget::startEncodingDetection(const QStringList& files)
     if (m_progressDialog) {
         m_progressDialog->setRange(0, m_totalFilesToProcess);
         m_progressDialog->setValue(0);
-        m_progressDialog->setLabelText(tr("Starting detection..." /* "开始检测..." */));
-        QApplication::processEvents();
+        m_progressDialog->setStatus(tr("Starting detection..." /* "开始检测..." */));
+        // 同 showProgressDialog：这里也不能 processEvents，
+        // 否则第一个 worker 的结果会在循环启动前就被派发处理
     }
 
     // 启动多个EncodingDetectWorker并行处理
@@ -2223,14 +2390,22 @@ void Widget::startFileConversion()
         return;
     }
 
-    // 备份与否由工具栏上的常驻勾选框决定，不再每次弹窗询问
-    const bool needBackup = ui_backup->isChecked();
-
     // 转换前先评估字符丢失风险：目标编码不支持某些字符时会静默写成 '?'，
     // 这类损坏事后很难发现，所以在动手前明确告警一次。
-    if (!confirmCharacterLoss(filesToConvert)) {
+    // 预检要读文件，放到后台线程做，否则点"开始转换"后界面会先僵住几秒。
+    setUiBusy(true);
+    startCharacterLossScan(filesToConvert);
+}
+
+void Widget::beginConversion(const QList<QPair<int, QString>>& filesToConvert)
+{
+    if (filesToConvert.isEmpty()) {
+        setUiBusy(false);
         return;
     }
+
+    // 备份与否由工具栏上的常驻勾选框决定，不再每次弹窗询问
+    const bool needBackup = ui_backup->isChecked();
 
     // 重置进度并开始转换
     resetProgressDialog();
@@ -2242,11 +2417,13 @@ void Widget::startFileConversion()
     showProgressDialog(tr("Converting Files" /* "正在转换文件" */));
     setUiBusy(true);
 
+    m_jobTimer.start();
+    m_lastEtaUpdateMs = 0;
+
     if (m_progressDialog) {
         m_progressDialog->setRange(0, m_totalFilesToProcess);
         m_progressDialog->setValue(0);
-        m_progressDialog->setLabelText(tr("Starting conversion..." /* "开始转换..." */));
-        QApplication::processEvents();
+        m_progressDialog->setStatus(tr("Starting conversion..." /* "开始转换..." */));
     }
 
     // 启动多个FileConvertWorker并行处理

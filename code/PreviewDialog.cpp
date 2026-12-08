@@ -1,36 +1,17 @@
 #include "PreviewDialog.hpp"
-#include "EncodingNames.hpp"
+#include "PreviewWorker.hpp"
 
 #include <QDialogButtonBox>
-#include <QFile>
 #include <QFileInfo>
 #include <QLabel>
 #include <QPlainTextEdit>
 #include <QTabWidget>
-#include <QTextCodec>
+#include <QThreadPool>
 #include <QVBoxLayout>
 
 namespace {
-
-// 读取文件开头的一段字节，供预览使用
-QByteArray readHead(const QString& filePath, int maxBytes, QString* error)
-{
-    QFile file(filePath);
-    if (!file.open(QFile::ReadOnly)) {
-        if (error) {
-            *error = QStringLiteral("Cannot open: %1").arg(file.errorString());
-        }
-        return QByteArray();
-    }
-    const QByteArray data = file.read(maxBytes);
-    file.close();
-    return data;
+const int kPreviewBytes = 256 * 1024;
 }
-
-// 预览里展示的样例字符数，够看清问题即可
-const int kSampleLength = 5;
-
-} // namespace
 
 PreviewDialog::PreviewDialog(const QString& filePath,
                              const QString& fromEncoding,
@@ -45,19 +26,32 @@ PreviewDialog::PreviewDialog(const QString& filePath,
     , ui_tabs(nullptr)
     , ui_sourceView(nullptr)
     , ui_targetView(nullptr)
+    , m_pool(new QThreadPool(this))
+    , m_cancelFlag(QSharedPointer<QAtomicInt>::create(0))
 {
     setWindowTitle(tr("Conversion Preview" /* "转换预览" */));
     resize(820, 560);
 
     buildUi();
 
-    QString error;
-    if (!loadContent(&error)) {
-        ui_sourceView->setPlainText(error);
-        ui_targetView->setPlainText(error);
-        ui_warning->setText(error);
-        return;
+    ui_sourceView->setPlainText(tr("Reading..." /* "正在读取..." */));
+    ui_targetView->setPlainText(tr("Reading..." /* "正在读取..." */));
+
+    // 单文件预览：一个线程足够，不与主界面的转换任务抢线程
+    m_pool->setMaxThreadCount(1);
+
+    PreviewWorker* worker = new PreviewWorker(m_filePath, m_fromEncoding, m_toEncoding, m_cancelFlag);
+    connect(worker, &PreviewWorker::finished, this, &PreviewDialog::onContentReady);
+    m_pool->start(worker);
+}
+
+PreviewDialog::~PreviewDialog()
+{
+    // 关闭对话框时通知后台停止；pool 析构会等 worker 退出，避免回调打到已销毁的对象
+    if (m_cancelFlag) {
+        m_cancelFlag->storeRelaxed(1);
     }
+    m_pool->waitForDone();
 }
 
 void PreviewDialog::buildUi()
@@ -97,63 +91,52 @@ void PreviewDialog::buildUi()
     layout->addWidget(buttons);
 }
 
-bool PreviewDialog::loadContent(QString* error)
+void PreviewDialog::showError(const QString& message)
 {
-    bool fromBom = false;
-    QTextCodec* fromCodec = EncodingNames::resolve(m_fromEncoding, &fromBom);
-    if (!fromCodec) {
-        if (error) {
-            *error = tr("Unsupported source encoding: %1" /* "不支持的源编码：%1" */).arg(m_fromEncoding);
-        }
-        return false;
+    ui_sourceView->setPlainText(message);
+    ui_targetView->setPlainText(message);
+    ui_warning->setText(message);
+    ui_warning->setStyleSheet(QStringLiteral("color:#c02b2b;"));
+}
+
+void PreviewDialog::onContentReady(const PreviewWorker::Result& result)
+{
+    // 取消或对话框已关闭时不再更新界面
+    if (!isVisible() && m_cancelFlag && m_cancelFlag->loadRelaxed() != 0) {
+        return;
     }
 
-    bool toBom = false;
-    QTextCodec* toCodec = EncodingNames::resolve(m_toEncoding, &toBom);
-    if (!toCodec) {
-        if (error) {
-            *error = tr("Unsupported target encoding: %1" /* "不支持的目标编码：%1" */).arg(m_toEncoding);
-        }
-        return false;
+    if (result.lostCount == -1) {
+        showError(tr("Unsupported source encoding: %1" /* "不支持的源编码：%1" */).arg(result.error));
+        return;
+    }
+    if (result.lostCount == -2) {
+        showError(tr("Unsupported target encoding: %1" /* "不支持的目标编码：%1" */).arg(result.error));
+        return;
+    }
+    if (!result.error.isEmpty()) {
+        showError(tr("Cannot read the file: %1" /* "无法读取文件：%1" */).arg(result.error));
+        return;
     }
 
-    QByteArray raw = readHead(m_filePath, kPreviewBytes, error);
-    if (raw.isNull() && error && !error->isEmpty()) {
-        return false;
+    ui_sourceView->setPlainText(result.sourceText);
+    ui_targetView->setPlainText(result.targetText);
+
+    if (result.truncated) {
+        ui_summary->setToolTip(
+            tr("Preview shows the first %1 KB of a %2 KB file." /* "仅预览前 %1 KB（文件共 %2 KB）。" */)
+                .arg(kPreviewBytes / 1024)
+                .arg(result.fileSize / 1024));
     }
 
-    // 源侧：跳过 UTF-8 BOM 再解码，否则首行会带一个不可见字符
-    QByteArray sourceBytes = raw;
-    if (EncodingNames::writesBom(m_fromEncoding) && sourceBytes.startsWith("\xEF\xBB\xBF")) {
-        sourceBytes.remove(0, 3);
-    }
-    const QString sourceText = fromCodec->toUnicode(sourceBytes);
-    ui_sourceView->setPlainText(sourceText);
-
-    // 目标侧：先按目标编码编码，再解码回来 —— 与真实转换的结果一致
-    const QByteArray encoded = toCodec->fromUnicode(sourceText);
-    ui_targetView->setPlainText(toCodec->toUnicode(encoded));
-
-    const int lost = EncodingNames::unmappableCount(toCodec, sourceText);
-
-    QStringList notes;
-    const qint64 fileSize = QFileInfo(m_filePath).size();
-    if (fileSize > kPreviewBytes) {
-        notes.append(tr("Preview shows the first %1 KB of a %2 KB file." /* "仅预览前 %1 KB（文件共 %2 KB）。" */)
-                         .arg(kPreviewBytes / 1024)
-                         .arg(fileSize / 1024));
-    }
-
-    if (lost > 0) {
-        // 举例说明具体丢了哪些字符，比只给个数字更容易判断严重程度
-        const QStringList samples = EncodingNames::unmappableSamples(toCodec, sourceText, kSampleLength);
-
+    if (result.lostCount > 0) {
         ui_warning->setText(
             tr("Warning: %1 character(s) cannot be represented in %2 and will be written as '?'." /* "警告：有 %1 个字符无法用 %2 表示，会被写成 '?'。" */)
-                .arg(lost)
+                .arg(result.lostCount)
                 .arg(m_toEncoding)
-            + (samples.isEmpty() ? QString()
-                                 : QString("\n") + tr("Examples: %1" /* "例如：%1" */).arg(samples.join(", "))));
+            + (result.samples.isEmpty()
+                   ? QString()
+                   : QString("\n") + tr("Examples: %1" /* "例如：%1" */).arg(result.samples.join(", "))));
         ui_warning->setStyleSheet(QStringLiteral("color:#c02b2b;"));
         ui_tabs->setCurrentWidget(ui_targetView);
     }
@@ -161,36 +144,4 @@ bool PreviewDialog::loadContent(QString* error)
         ui_warning->setText(tr("All characters can be represented in the target encoding." /* "所有字符都能用目标编码表示。" */));
         ui_warning->setStyleSheet(QString());
     }
-
-    if (!notes.isEmpty()) {
-        ui_summary->setToolTip(notes.join("\n"));
-    }
-    return true;
-}
-
-QString PreviewDialog::inspect(const QString& filePath,
-                               const QString& fromEncoding,
-                               const QString& toEncoding)
-{
-    bool fromBom = false;
-    QTextCodec* fromCodec = EncodingNames::resolve(fromEncoding, &fromBom);
-    bool toBom = false;
-    QTextCodec* toCodec = EncodingNames::resolve(toEncoding, &toBom);
-    if (!fromCodec || !toCodec) {
-        return QString();
-    }
-
-    QString error;
-    const QByteArray raw = readHead(filePath, kPreviewBytes, &error);
-    if (raw.isNull()) {
-        return QString();
-    }
-
-    QByteArray sourceBytes = raw;
-    if (EncodingNames::writesBom(fromEncoding) && sourceBytes.startsWith("\xEF\xBB\xBF")) {
-        sourceBytes.remove(0, 3);
-    }
-
-    const int lost = EncodingNames::unmappableCount(toCodec, fromCodec->toUnicode(sourceBytes));
-    return lost > 0 ? QString::number(lost) : QString();
 }

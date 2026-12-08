@@ -1,12 +1,16 @@
 #ifndef PREVIEWDIALOG_HPP
 #define PREVIEWDIALOG_HPP
 
+#include "PreviewWorker.hpp"
+
 #include <QDialog>
+#include <QAtomicInt>
+#include <QSharedPointer>
 
 class QLabel;
 class QPlainTextEdit;
 class QTabWidget;
-class QTextCodec;
+class QThreadPool;
 
 /**
  * 转换预览：转换前先看会发生什么。
@@ -15,6 +19,8 @@ class QTextCodec;
  *  - 按源编码解码后的内容（转换后应当读起来一样）
  *  - 按目标编码实际写出的字节再解码回来的内容（字符丢失会直接显示为 ?）
  * 无法映射的字符数量与样例单独提示，避免"转完才发现丢字"。
+ *
+ * 内容在后台线程计算，窗口先用"正在读取"占位，大文件也不会看起来像卡死。
  */
 class PreviewDialog : public QDialog
 {
@@ -25,15 +31,14 @@ public:
                   const QString& fromEncoding,
                   const QString& toEncoding,
                   QWidget* parent = nullptr);
+    ~PreviewDialog() override;
 
-    // 供批量预览使用：只解析并返回告警，不弹出窗口
-    static QString inspect(const QString& filePath,
-                           const QString& fromEncoding,
-                           const QString& toEncoding);
+private slots:
+    void onContentReady(const PreviewWorker::Result& result);
 
 private:
     void buildUi();
-    bool loadContent(QString* error);
+    void showError(const QString& message);
 
     QString     m_filePath;
     QString     m_fromEncoding;
@@ -45,8 +50,8 @@ private:
     QPlainTextEdit* ui_sourceView;
     QPlainTextEdit* ui_targetView;
 
-    // 预览最多读取的字节数：大文件不阻塞界面
-    static const int kPreviewBytes = 256 * 1024;
+    QThreadPool*                m_pool;
+    QSharedPointer<QAtomicInt>  m_cancelFlag;
 };
 
 #endif   // PREVIEWDIALOG_HPP

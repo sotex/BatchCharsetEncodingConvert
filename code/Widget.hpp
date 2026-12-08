@@ -3,18 +3,21 @@
 
 #include "EncodingDetectWorker.hpp"
 #include "ReportWriter.hpp"
+#include "CharLossScanner.hpp"
 
 #include <QDir>
 #include <QWidget>
 #include <QThreadPool>
 #include <QAtomicInt>
-#include <QProgressDialog>
+#include "ProgressDialog.hpp"
 #include <QVector>
 #include <QPair>
 #include <QStringList>
 #include <QList>
+#include <QHash>
 #include <QSharedPointer>
 #include <QKeySequence>
+#include <QElapsedTimer>
 
 class QTableView;
 class QStandardItemModel;
@@ -94,6 +97,11 @@ private slots:
     void onRestoreFromBackup();
     void onExportReport();
     void onFileConverted(const QString& filePath, const QString& backupPath);
+
+    // 第四批：转换前字符丢失预检（后台线程）
+    void onLossScanProgress(int done, int total, const QString& currentFile);
+    void onLossScanFileAffected(const QString& filePath, int lostCount);
+    void onLossScanFinished(int checked, int affected, int totalLost, int skipped, bool cancelled);
 
     // 筛选与搜索
     void onFilterChanged();
@@ -176,8 +184,19 @@ private:
     QVector<ReportWriter::Row> collectReportRows() const;
     QString statusText(int status) const;
 
-    // 转换前扫描待转换行，如有字符无法用目标编码表示则先告警；返回 false 表示用户取消
-    bool confirmCharacterLoss(const QList<QPair<int, QString>>& filesToConvert);
+    // 第四批
+    // 转换前在后台线程抽查待转换文件，检测目标编码无法表示的字符
+    void startCharacterLossScan(const QList<QPair<int, QString>>& filesToConvert);
+    void beginConversion(const QList<QPair<int, QString>>& filesToConvert);
+
+    // 路径 → 源模型行号。转换/还原时按路径回查，避免每次都线性扫全表
+    int     rowForPath(const QString& filePath) const;
+    void    rebuildRowIndex() const;
+    void    invalidateRowIndex();
+
+    // 进度框剩余时间估算
+    void    updateProgressEta(int value, int maximum);
+    QString formatDuration(qint64 milliseconds) const;
 
 private:
     QTableView*             ui_fileTable;
@@ -213,13 +232,26 @@ private:
     // 多线程相关成员
     QThreadPool*        m_threadPool;
     QSharedPointer<QAtomicInt> m_cancelFlag;      // 当前任务的取消标志（每个任务独立）
-    QProgressDialog*    m_progressDialog;
+    ProgressDialog*     m_progressDialog;
     int                 m_totalFilesToProcess;
     int                 m_processedFiles;
     int                 m_conversionSuccessCount;
     int                 m_conversionFailCount;
     int                 m_finishedTaskCount;      // 已结束的 worker 数（含被取消的）
     int                 m_jobEpoch;              // 任务世代号，用于丢弃上一批迟到的信号
+
+    // 第四批：路径索引（延迟构建，任何行增删都会作废）
+    mutable QHash<QString, int> m_rowIndex;
+    mutable bool                m_rowIndexValid;
+
+    // 第四批：字符丢失预检结果
+    QSharedPointer<QAtomicInt>  m_lossScanFlag;   // 与转换任务分开，取消预检不影响转换
+    QList<QPair<QString, int>>  m_lossSamples;    // 文件名 → 丢失字符数
+    QList<QPair<int, QString>>  m_pendingConvert;  // 预检通过后待转换的行
+
+    // 第四批：进度与耗时
+    QElapsedTimer       m_jobTimer;
+    qint64              m_lastEtaUpdateMs;
 };
 
 #endif   // WIDGET_H

@@ -41,7 +41,7 @@
     </message>
     <message>
         <source>Warning: %1 character(s) cannot be represented in %2 and will be written as &apos;?&apos;.</source>
-        <translation>警告：有 %1 个字符无法用 %2 表示，会被写成 '?'。</translation>
+        <translation>警告：有 %1 个字符无法用 %2 表示，会被写成 &apos;?&apos;。</translation>
     </message>
     <message>
         <source>Examples: %1</source>
@@ -50,6 +50,25 @@
     <message>
         <source>All characters can be represented in the target encoding.</source>
         <translation>所有字符都能用目标编码表示。</translation>
+    </message>
+    <message>
+        <source>Reading...</source>
+        <translation>正在读取...</translation>
+    </message>
+    <message>
+        <source>Cannot read the file: %1</source>
+        <translation>无法读取文件：%1</translation>
+    </message>
+</context>
+<context>
+    <name>ProgressDialog</name>
+    <message>
+        <source>Cancel</source>
+        <translation>取消</translation>
+    </message>
+    <message>
+        <source>Cancelling...</source>
+        <translation>正在取消...</translation>
     </message>
 </context>
 <context>
@@ -579,12 +598,12 @@ This overwrites the current content and deletes the backup.</source>
     <message>
         <source>%1 of %2 checked file(s) contain characters that cannot be represented in the target encoding.
 They will be written as &apos;?&apos; and cannot be undone unless you keep a backup.</source>
-        <translation>抽查的 %2 个文件中有 %1 个含有目标编码无法表示的字符。
-这些字符会被写成 '?'，若不保留备份将无法恢复。</translation>
+        <translation type="vanished">抽查的 %2 个文件中有 %1 个含有目标编码无法表示的字符。
+这些字符会被写成 &apos;?&apos;，若不保留备份将无法恢复。</translation>
     </message>
     <message>
         <source>(Only the first %1 file(s) were checked.)</source>
-        <translation>（仅检查了前 %1 个文件。）</translation>
+        <translation type="vanished">（仅检查了前 %1 个文件。）</translation>
     </message>
     <message>
         <source>Backup is currently disabled.</source>
@@ -617,6 +636,48 @@ They will be written as &apos;?&apos; and cannot be undone unless you keep a bac
 %1</source>
         <translation>报告已保存到：
 %1</translation>
+    </message>
+    <message>
+        <source>Double-click a file name to open it with the default app.</source>
+        <translation>双击文件名可用默认程序打开。</translation>
+    </message>
+    <message>
+        <source>A conversion or scan is still running. Stop it and exit?</source>
+        <translation>仍有转换或扫描在进行。要停止并退出吗？</translation>
+    </message>
+    <message>
+        <source>Checking for Character Loss</source>
+        <translation>正在检查字符丢失</translation>
+    </message>
+    <message>
+        <source>Checking files...</source>
+        <translation>正在检查文件...</translation>
+    </message>
+    <message>
+        <source>Checking: %1</source>
+        <translation>正在检查：%1</translation>
+    </message>
+    <message>
+        <source>%1 of %2 checked file(s) contain %3 character(s) that cannot be represented in the target encoding.
+They will be written as &apos;?&apos; and cannot be undone unless you keep a backup.</source>
+        <translation>抽查的 %2 个文件中有 %1 个含有目标编码无法表示的字符（共 %3 个）。
+这些字符会被写成 &apos;?&apos;，若不保留备份将无法恢复。</translation>
+    </message>
+    <message>
+        <source>(%1 file(s) were not checked.)</source>
+        <translation>（另有 %1 个文件未检查。）</translation>
+    </message>
+    <message>
+        <source>%1s</source>
+        <translation>%1 秒</translation>
+    </message>
+    <message>
+        <source>%1m %2s</source>
+        <translation>%1 分 %2 秒</translation>
+    </message>
+    <message>
+        <source>Elapsed %1 · about %2 left</source>
+        <translation>已用 %1 · 剩余约 %2</translation>
     </message>
 </context>
 </TS>
