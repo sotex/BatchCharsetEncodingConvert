@@ -9,6 +9,7 @@
 #include "PreviewDialog.hpp"
 #include "ReportWriter.hpp"
 #include "CharLossScanner.hpp"
+#include "RestoreWorker.hpp"
 
 #include <QHeaderView>
 #include <QStandardItemModel>
@@ -164,6 +165,9 @@ Widget::Widget(QWidget* parent)
     , m_rowIndexValid(false)
     , m_lossScanFlag(QSharedPointer<QAtomicInt>::create(0))
     , m_lastEtaUpdateMs(0)
+    , m_restoreFlag(QSharedPointer<QAtomicInt>::create(0))
+    , m_restoreSuccess(0)
+    , m_restoreFailedCount(0)
 {
     this->setWindowTitle(tr("Batch Charset Encoding Conversion" /* "批量字符集编码转换" */));
     this->setMinimumSize(760, 460);
@@ -404,7 +408,14 @@ void Widget::addShortcut(const QKeySequence& key, void (Widget::*slot)())
 {
     QShortcut* sc = new QShortcut(key, this);
     sc->setContext(Qt::WindowShortcut);
-    connect(sc, &QShortcut::activated, this, slot);
+    // 忙碌时按钮虽然被禁用，快捷键却是直接调槽函数的，能绕过 setEnabled。
+    // 统一在这里拦一道，避免转换进行中又去清空列表 / 再来一次撤销。
+    connect(sc, &QShortcut::activated, this, [this, slot]() {
+        if (m_busy) {
+            return;
+        }
+        (this->*slot)();
+    });
 }
 
 void Widget::initShortcuts()
@@ -510,8 +521,10 @@ void Widget::closeEvent(QCloseEvent* event)
 
     saveSettings();
 
+    // 三个阶段各有独立标志，关闭时要全部置位，否则撤销任务会跑到 3 秒超时才放手
     if (m_lossScanFlag) { m_lossScanFlag->storeRelaxed(1); }
-    if (m_cancelFlag) { m_cancelFlag->storeRelaxed(1); }
+    if (m_restoreFlag)  { m_restoreFlag->storeRelaxed(1); }
+    if (m_cancelFlag)   { m_cancelFlag->storeRelaxed(1); }
     if (m_threadPool) {
         // 还没开始的任务直接丢掉，正在跑的任务看到取消标志会很快返回
         m_threadPool->clear();
@@ -1771,8 +1784,7 @@ void Widget::onRestoreFromBackup()
     }
 
     // 先筛出真正能还原的行，避免"部分成功"造成误解
-    QVector<int>     restorable;
-    QStringList      backupPaths;
+    QVector<int> restorable;
     for (int row : rows) {
         QStandardItem* statusItem = ui_fileModel->item(row, COL_STATUS);
         if (!statusItem || rowStatus(row) != StatusDone) {
@@ -1783,7 +1795,6 @@ void Widget::onRestoreFromBackup()
             continue;
         }
         restorable.append(row);
-        backupPaths.append(backup);
     }
 
     if (restorable.isEmpty()) {
@@ -1802,47 +1813,119 @@ void Widget::onRestoreFromBackup()
     }
 
     setUiBusy(true);
-    int succeeded = 0;
-    QStringList failed;
-    for (int i = 0; i < restorable.size(); ++i) {
-        const int row = restorable.at(i);
+
+    // 还原要整份读备份再整份写回，几十个大文件放主线程就是几秒无响应，
+    // 这里和转换一样丢给 QThreadPool，进度与结果通过信号回填。
+    m_restoreFlag = QSharedPointer<QAtomicInt>::create(0);
+    m_restoreSuccess = 0;
+    m_restoreFailedCount = 0;
+    m_restoreFailures.clear();
+
+    QVector<int> restoreRows;
+    QStringList  restorePaths;
+    restoreRows.reserve(restorable.size());
+    restorePaths.reserve(restorable.size());
+    for (int row : restorable) {
         QStandardItem* pathItem = ui_fileModel->item(row, COL_FULLPATH);
         if (!pathItem) {
             continue;
         }
-
-        QString usedBackup;
-        QString error;
-        if (BackupUtil::restore(pathItem->text(), &usedBackup, &error)) {
-            ++succeeded;
-            // 还原后文件回到源编码内容，状态回到"待转换"
-            QStandardItem* statusItem = ui_fileModel->item(row, COL_STATUS);
-            if (statusItem) {
-                statusItem->setData(QString(), ROLE_BACKUP);
-            }
-            QStandardItem* fromItem = ui_fileModel->item(row, COL_ENCODE);
-            QStandardItem* toItem   = ui_fileModel->item(row, COL_OUT_ENCODE);
-            const bool sameEncoding = fromItem && toItem && fromItem->text() == toItem->text();
-            setRowStatus(row, sameEncoding ? StatusSkipped : StatusPending);
-        }
-        else {
-            failed.append(QString("%1  —  %2").arg(pathItem->text(), error));
-        }
+        restoreRows.append(row);
+        restorePaths.append(pathItem->text());
     }
-    setUiBusy(false);
 
+    if (restorePaths.isEmpty()) {
+        setUiBusy(false);
+        return;
+    }
+
+    m_jobTimer.start();
+    m_lastEtaUpdateMs = 0;
+
+    resetProgressDialog();
+    showProgressDialog(tr("Undo Conversion" /* "撤销转换" */));
+    if (m_progressDialog) {
+        m_progressDialog->setRange(0, restorePaths.size());
+        m_progressDialog->setValue(0);
+        m_progressDialog->setStatus(tr("Restoring from backup..." /* "正在从备份还原..." */));
+    }
+
+    RestoreWorker* worker = new RestoreWorker(restoreRows, restorePaths, m_restoreFlag);
+    connect(worker, &RestoreWorker::progress, this, &Widget::onRestoreProgress);
+    connect(worker, &RestoreWorker::restored, this, &Widget::onRestoreOneDone);
+    connect(worker, &RestoreWorker::restoreFailed, this, &Widget::onRestoreOneFailed);
+    connect(worker, &RestoreWorker::finished, this, &Widget::onRestoreFinished);
+    m_threadPool->start(worker);
+}
+
+void Widget::onRestoreProgress(int done, int total, const QString& currentFile)
+{
+    if (!m_progressDialog) {
+        return;
+    }
+    m_progressDialog->setValue(done);
+    if (!currentFile.isEmpty()) {
+        m_progressDialog->setDetail(QFileInfo(currentFile).fileName());
+    }
+    updateProgressEta(done, total);
+}
+
+void Widget::onRestoreOneDone(int row)
+{
+    ++m_restoreSuccess;
+    if (row < 0 || row >= ui_fileModel->rowCount()) {
+        return;
+    }
+
+    // 还原后文件回到转换前的内容，状态退回"待转换"
+    QStandardItem* statusItem = ui_fileModel->item(row, COL_STATUS);
+    if (statusItem) {
+        statusItem->setData(QString(), ROLE_BACKUP);
+    }
+    QStandardItem* fromItem = ui_fileModel->item(row, COL_ENCODE);
+    QStandardItem* toItem   = ui_fileModel->item(row, COL_OUT_ENCODE);
+    const bool sameEncoding = fromItem && toItem && fromItem->text() == toItem->text();
+    setRowStatus(row, sameEncoding ? StatusSkipped : StatusPending);
+}
+
+void Widget::onRestoreOneFailed(int row, const QString& error)
+{
+    ++m_restoreFailedCount;
+    QStandardItem* pathItem = (row >= 0 && row < ui_fileModel->rowCount())
+                                  ? ui_fileModel->item(row, COL_FULLPATH)
+                                  : nullptr;
+    const QString path = pathItem ? pathItem->text() : tr("(unknown file)" /* "（未知文件）" */);
+    m_restoreFailures.append(QString("%1  —  %2").arg(path, error));
+}
+
+void Widget::onRestoreFinished(int succeeded, int failed, bool cancelled)
+{
+    Q_UNUSED(succeeded)
+    Q_UNUSED(failed)
+
+    hideProgressDialog();
+    setUiBusy(false);
     refreshFilterView();
     updateActionStates();
 
-    if (failed.isEmpty()) {
+    const int total = m_restoreSuccess + m_restoreFailedCount;
+    if (cancelled) {
+        // 取消时如实说明"还原了几个、还剩几个"，不要让用户以为已经全好了
         QMessageBox::information(this, tr("Undo Conversion" /* "撤销转换" */),
-            tr("Restored %1 file(s) from backup." /* "已从备份还原 %1 个文件。" */).arg(succeeded));
+            tr("Undo stopped. %1 of %2 file(s) restored." /* "已停止撤销。%2 个文件中已还原 %1 个。" */)
+                .arg(m_restoreSuccess).arg(total));
+        return;
+    }
+
+    if (m_restoreFailures.isEmpty()) {
+        QMessageBox::information(this, tr("Undo Conversion" /* "撤销转换" */),
+            tr("Restored %1 file(s) from backup." /* "已从备份还原 %1 个文件。" */).arg(m_restoreSuccess));
     }
     else {
         QMessageBox::warning(this, tr("Undo Conversion" /* "撤销转换" */),
             tr("Restored %1 file(s), %2 failed:" /* "已还原 %1 个，%2 个失败：" */)
-                .arg(succeeded).arg(failed.size())
-            + "\n\n" + failed.join("\n"));
+                .arg(m_restoreSuccess).arg(m_restoreFailures.size())
+            + "\n\n" + m_restoreFailures.join("\n"));
     }
 }
 
@@ -2049,8 +2132,9 @@ void Widget::onExportReport()
 
 void Widget::onProgressDialogCanceled()
 {
-    // 预检与转换各有独立标志：取消当前阶段不应把下一阶段也判成已取消
+    // 各阶段各有独立标志：取消当前阶段不应把别的阶段也判成已取消
     if (m_lossScanFlag) { m_lossScanFlag->storeRelaxed(1); }
+    if (m_restoreFlag) { m_restoreFlag->storeRelaxed(1); }
     if (m_cancelFlag) { m_cancelFlag->storeRelaxed(1); }
 }
 

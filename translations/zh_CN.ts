@@ -679,5 +679,17 @@ They will be written as &apos;?&apos; and cannot be undone unless you keep a bac
         <source>Elapsed %1 · about %2 left</source>
         <translation>已用 %1 · 剩余约 %2</translation>
     </message>
+    <message>
+        <source>Restoring from backup...</source>
+        <translation>正在从备份还原...</translation>
+    </message>
+    <message>
+        <source>(unknown file)</source>
+        <translation>（未知文件）</translation>
+    </message>
+    <message>
+        <source>Undo stopped. %1 of %2 file(s) restored.</source>
+        <translation>已停止撤销。%2 个文件中已还原 %1 个。</translation>
+    </message>
 </context>
 </TS>

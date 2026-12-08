@@ -84,6 +84,7 @@ SOURCES += code/main.cpp \
     code/CharLossScanner.cpp \
     code/PreviewWorker.cpp \
     code/ProgressDialog.cpp \
+    code/RestoreWorker.cpp \
     $$UCHARDET_SOURCES
 
 HEADERS += \
@@ -100,6 +101,7 @@ HEADERS += \
     code/CharLossScanner.hpp \
     code/PreviewWorker.hpp \
     code/ProgressDialog.hpp \
+    code/RestoreWorker.hpp \
     $$PWD/universalchardet/uchardet.h \
     $$PWD/universalchardet/nsUniversalDetector.h \
     $$PWD/universalchardet/nsCharSetProber.h \

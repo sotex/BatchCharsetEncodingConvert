@@ -103,6 +103,12 @@ private slots:
     void onLossScanFileAffected(const QString& filePath, int lostCount);
     void onLossScanFinished(int checked, int affected, int totalLost, int skipped, bool cancelled);
 
+    // 第四批：撤销（从备份还原）在后台线程执行
+    void onRestoreProgress(int done, int total, const QString& currentFile);
+    void onRestoreOneDone(int row);
+    void onRestoreOneFailed(int row, const QString& error);
+    void onRestoreFinished(int succeeded, int failed, bool cancelled);
+
     // 筛选与搜索
     void onFilterChanged();
     void focusSearchField();
@@ -252,6 +258,12 @@ private:
     // 第四批：进度与耗时
     QElapsedTimer       m_jobTimer;
     qint64              m_lastEtaUpdateMs;
+
+    // 第四批：撤销任务的收尾状态
+    QSharedPointer<QAtomicInt> m_restoreFlag;     // 与转换/预检分开，互不干扰
+    int                 m_restoreSuccess;
+    int                 m_restoreFailedCount;
+    QStringList         m_restoreFailures;
 };
 
 #endif   // WIDGET_H
