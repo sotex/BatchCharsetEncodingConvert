@@ -5,6 +5,7 @@
 #include <QString>
 #include <QRunnable>
 #include <QAtomicInt>
+#include <QSharedPointer>
 
 class QTextCodec;
 
@@ -17,7 +18,7 @@ public:
                       const QString& fromEncoding,
                       const QString& toEncoding,
                       bool createBackup,
-                      QAtomicInt* cancelFlag);
+                      QSharedPointer<QAtomicInt> cancelFlag);
     ~FileConvertWorker();
 
     void run() override;
@@ -26,6 +27,9 @@ signals:
     void progressUpdated(int successCount, int failCount, const QString& currentFile);
     void conversionCompleted(int successCount, int failCount);
     void conversionError(const QString& filePath, const QString& error);
+
+    // 无进度可报（被取消）时也会发一次，保证界面计数能收尾
+    void taskFinished();
 
 private:
     static QString backupPathFor(const QString& filePath);
@@ -41,7 +45,7 @@ private:
     QString        m_fromEncoding;
     QString        m_toEncoding;
     bool           m_createBackup;
-    QAtomicInt*    m_cancelFlag;
+    QSharedPointer<QAtomicInt> m_cancelFlag;
 };
 
 #endif   // FILECONVERTWORKER_HPP

@@ -4,7 +4,7 @@
 #include <QFileInfo>
 #include <QDebug>
 
-FileScanWorker::FileScanWorker(const QString& dirPath, const QStringList& extensions, QAtomicInt* cancelFlag)
+FileScanWorker::FileScanWorker(const QString& dirPath, const QStringList& extensions, QSharedPointer<QAtomicInt> cancelFlag)
     : m_dirPath(dirPath)
     , m_extensions(extensions)
     , m_cancelFlag(cancelFlag)
@@ -29,7 +29,7 @@ void FileScanWorker::run()
     int count = 0;
     scanFilesRecursively(dir, m_extensions, fileList, count);
 
-    if (m_cancelFlag && m_cancelFlag->load() != 0) {
+    if (m_cancelFlag && m_cancelFlag->loadRelaxed() != 0) {
         emit scanCompleted(QStringList());  // 返回空列表表示取消
         return;
     }
@@ -39,7 +39,7 @@ void FileScanWorker::run()
 
 void FileScanWorker::scanFilesRecursively(QDir& dir, const QStringList& extensions, QStringList& fileList, int& count)
 {
-    if (m_cancelFlag && m_cancelFlag->load() != 0) {
+    if (m_cancelFlag && m_cancelFlag->loadRelaxed() != 0) {
         return;
     }
 
@@ -50,7 +50,7 @@ void FileScanWorker::scanFilesRecursively(QDir& dir, const QStringList& extensio
     QFileInfoList entries = dir.entryInfoList();
 
     for (const QFileInfo& entry : entries) {
-        if (m_cancelFlag && m_cancelFlag->load() != 0) {
+        if (m_cancelFlag && m_cancelFlag->loadRelaxed() != 0) {
             return;
         }
 

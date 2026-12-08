@@ -49,7 +49,7 @@ FileConvertWorker::FileConvertWorker(const QString& filePath,
                                        const QString& fromEncoding,
                                        const QString& toEncoding,
                                        bool createBackup,
-                                       QAtomicInt* cancelFlag)
+                                       QSharedPointer<QAtomicInt> cancelFlag)
     : m_filePath(filePath)
     , m_fromEncoding(fromEncoding)
     , m_toEncoding(toEncoding)
@@ -66,7 +66,7 @@ FileConvertWorker::~FileConvertWorker()
 void FileConvertWorker::run()
 {
     if (m_cancelFlag && m_cancelFlag->loadRelaxed() != 0) {
-        emit conversionCompleted(0, 0);
+        emit taskFinished();
         return;
     }
 
@@ -77,6 +77,7 @@ void FileConvertWorker::run()
         const QString reason = QString("Unsupported source encoding: %1").arg(m_fromEncoding);
         emit conversionError(m_filePath, reason);
         emit progressUpdated(0, 1, m_filePath);
+        emit taskFinished();
         return;
     }
 
@@ -86,6 +87,7 @@ void FileConvertWorker::run()
         const QString reason = QString("Unsupported target encoding: %1").arg(m_toEncoding);
         emit conversionError(m_filePath, reason);
         emit progressUpdated(0, 1, m_filePath);
+        emit taskFinished();
         return;
     }
 
@@ -95,12 +97,13 @@ void FileConvertWorker::run()
         if (!backupFile(m_filePath, &backupError)) {
             emit conversionError(m_filePath, "Backup failed: " + backupError);
             emit progressUpdated(0, 1, m_filePath);
+            emit taskFinished();
             return;
         }
     }
 
     if (m_cancelFlag && m_cancelFlag->loadRelaxed() != 0) {
-        emit conversionCompleted(0, 0);
+        emit taskFinished();
         return;
     }
 
@@ -113,6 +116,7 @@ void FileConvertWorker::run()
         emit conversionError(m_filePath, error);
         emit progressUpdated(0, 1, m_filePath);
     }
+    emit taskFinished();
 }
 
 QString FileConvertWorker::backupPathFor(const QString& filePath)

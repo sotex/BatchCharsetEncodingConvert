@@ -7,6 +7,7 @@
 
 #include <QHeaderView>
 #include <QStandardItemModel>
+#include <QSortFilterProxyModel>
 #include <QStringList>
 #include <QTableView>
 #include <QAbstractItemView>
@@ -14,6 +15,11 @@
 #include <QComboBox>
 #include <QLabel>
 #include <QAction>
+#include <QLineEdit>
+#include <QCheckBox>
+#include <QShortcut>
+#include <QSettings>
+#include <QSet>
 #include <set>
 
 #include <QDebug>
@@ -31,40 +37,127 @@
 #include <QMessageBox>
 #include <QApplication>
 #include <QClipboard>
+#include <QColor>
 #include <QVector>
 #include <QPair>
-#include <QSet>
 #include <QDesktopServices>
 #include <QUrl>
 #include <QProcess>
 #include <QModelIndexList>
+#include <QMimeData>
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QCloseEvent>
 #include <algorithm>
 
+namespace {
+
+// 视图上挂过滤代理：按关键字（文件名 / 完整路径）与状态筛选，且不改变源模型行号
+class FileFilterProxyModel : public QSortFilterProxyModel
+{
+public:
+    explicit FileFilterProxyModel(QObject* parent = nullptr)
+        : QSortFilterProxyModel(parent)
+        , m_status(-1)
+    {
+    }
+
+    void setStatusFilter(int status)
+    {
+        m_status = status;
+        refresh();
+    }
+
+    void setTextFilter(const QString& text)
+    {
+        m_text = text.trimmed();
+        refresh();
+    }
+
+    // invalidateFilter() 是 protected，对外暴露一层
+    void refresh() { invalidateFilter(); }
+
+protected:
+    bool filterAcceptsRow(int sourceRow, const QModelIndex& sourceParent) const override
+    {
+        Q_UNUSED(sourceParent)
+
+        const QStandardItemModel* model = qobject_cast<const QStandardItemModel*>(sourceModel());
+        if (!model) {
+            return true;
+        }
+
+        if (!m_text.isEmpty()) {
+            const QStandardItem* nameItem = model->item(sourceRow, Widget::COL_NAME);
+            const QStandardItem* pathItem = model->item(sourceRow, Widget::COL_FULLPATH);
+            const QString name = nameItem ? nameItem->text() : QString();
+            const QString path = pathItem ? pathItem->text() : QString();
+            if (!name.contains(m_text, Qt::CaseInsensitive)
+                && !path.contains(m_text, Qt::CaseInsensitive)) {
+                return false;
+            }
+        }
+
+        if (m_status >= 0) {
+            const QStandardItem* statusItem = model->item(sourceRow, Widget::COL_STATUS);
+            const int status = statusItem ? statusItem->data(Qt::UserRole).toInt()
+                                          : int(Widget::StatusPending);
+            if (status != m_status) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+private:
+    int     m_status;
+    QString m_text;
+};
+
+// 路径归一化：Windows 下大小写不敏感
+QString normalizedPath(const QString& filePath)
+{
+    QString p = QDir::cleanPath(QFileInfo(filePath).absoluteFilePath());
+#ifdef Q_OS_WIN
+    p = p.toLower();
+#endif
+    return p;
+}
+
+} // namespace
 
 Widget::Widget(QWidget* parent)
     : QWidget(parent)
     , ui_fileTable(nullptr)
     , ui_fileModel(nullptr)
+    , ui_proxyModel(nullptr)
     , ui_fileSelect(nullptr)
     , ui_dirSelect(nullptr)
     , ui_clearList(nullptr)
     , ui_ConvertTo(nullptr)
     , ui_Exit(nullptr)
     , ui_uniformOut(nullptr)
+    , ui_backup(nullptr)
+    , ui_search(nullptr)
+    , ui_statusFilter(nullptr)
     , ui_statusBar(nullptr)
-    , m_contextMenu(nullptr)
-    , m_applyToAllUnknown(false)
     , m_busy(false)
+    , m_fromDrop(false)
     , m_threadPool(nullptr)
-    , m_cancelFlag(0)
+    , m_cancelFlag(QSharedPointer<QAtomicInt>::create(0))
     , m_progressDialog(nullptr)
     , m_totalFilesToProcess(0)
     , m_processedFiles(0)
     , m_conversionSuccessCount(0)
     , m_conversionFailCount(0)
+    , m_finishedTaskCount(0)
 {
     this->setWindowTitle(tr("Batch Charset Encoding Conversion" /* "批量字符集编码转换" */));
     this->setMinimumSize(760, 460);
+
+    // 允许把文件 / 文件夹直接拖进窗口
+    setAcceptDrops(true);
 
     // 注册FileEncodingResult到元类型系统
     qRegisterMetaType<FileEncodingResult>("FileEncodingResult");
@@ -89,26 +182,104 @@ Widget::Widget(QWidget* parent)
 
     // 初始化工具栏与按钮（插入到表格上方）
     initToolBar();
+    initFilterBar();
+    initShortcuts();
+
+    // 还原上次的窗口几何、列宽、输出编码等
+    loadSettings();
+
+    connect(ui_fileTable->selectionModel(), &QItemSelectionModel::selectionChanged,
+            this, &Widget::onSelectionChanged);
 
     updateStatusBar();
     updateActionStates();
+
 }
 
 Widget::~Widget() {}
+
+// ==================== 界面构建 ====================
+
+void Widget::initFileTable()
+{
+    ui_fileModel = new QStandardItemModel(this);
+    QStringList tableheader = {
+        tr("File Name" /* "文件名" */),
+        tr("Size" /* "大小" */),
+        tr("Encoding" /* "编码" */),
+        tr("Output Encoding" /* "输出编码" */),
+        tr("Status" /* "状态" */),
+        tr("Path" /* "路径" */)
+    };
+    for (int i = 0; i < tableheader.size(); ++i) {
+        QStandardItem* item = new QStandardItem(tableheader[i]);
+        ui_fileModel->setHorizontalHeaderItem(i, item);
+    }
+
+    // 过滤代理：搜索关键字 + 状态筛选
+    ui_proxyModel = new FileFilterProxyModel(this);
+    ui_proxyModel->setSourceModel(ui_fileModel);
+    ui_proxyModel->setDynamicSortFilter(true);
+
+    ui_fileTable = new QTableView(this);
+    ui_fileTable->setModel(ui_proxyModel);
+
+    // 表格不接管文件拖放，让事件冒泡到主窗口统一处理
+    ui_fileTable->setAcceptDrops(false);
+    ui_fileTable->viewport()->setAcceptDrops(false);
+
+    ui_fileTable->setEditTriggers(QAbstractItemView::DoubleClicked
+                                  | QAbstractItemView::SelectedClicked
+                                  | QAbstractItemView::EditKeyPressed);
+    ui_fileTable->setSelectionBehavior(QAbstractItemView::SelectItems);
+    ui_fileTable->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    ui_fileTable->setAlternatingRowColors(true);
+    ui_fileTable->verticalHeader()->setVisible(false);
+    ui_fileTable->setWordWrap(false);
+
+    // 排序交给代理，用户点表头即可按列排；批量插入期间会临时关闭
+    ui_fileTable->setSortingEnabled(true);
+
+    ui_fileTable->setItemDelegateForColumn(COL_ENCODE, new ComboxDelegate(this, false));
+    ui_fileTable->setItemDelegateForColumn(COL_OUT_ENCODE, new ComboxDelegate(this, true));
+
+    // 表头右键菜单
+    QHeaderView* headerView = ui_fileTable->horizontalHeader();
+    headerView->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(headerView, &QHeaderView::customContextMenuRequested, this, &Widget::onHeaderContextMenu);
+
+    // 数据行右键菜单
+    ui_fileTable->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(ui_fileTable, &QTableView::customContextMenuRequested, this, &Widget::onTableContextMenu);
+
+    // 隐藏完整路径列
+    ui_fileTable->setColumnHidden(COL_FULLPATH, true);
+
+    // 列宽策略：文件名列自适应拉伸，其余按内容/固定
+    headerView->setSectionResizeMode(COL_NAME, QHeaderView::Stretch);
+    headerView->setSectionResizeMode(COL_SIZE, QHeaderView::ResizeToContents);
+    headerView->setSectionResizeMode(COL_ENCODE, QHeaderView::Interactive);
+    headerView->setSectionResizeMode(COL_OUT_ENCODE, QHeaderView::Interactive);
+    headerView->setSectionResizeMode(COL_STATUS, QHeaderView::ResizeToContents);
+    headerView->setStretchLastSection(false);
+
+    ui_fileTable->setColumnWidth(COL_ENCODE, 130);
+    ui_fileTable->setColumnWidth(COL_OUT_ENCODE, 130);
+}
 
 void Widget::initToolBar()
 {
     // 初始化按钮
     ui_fileSelect = new QPushButton(tr("Add Files..." /* "添加文件..." */), this);
-    ui_fileSelect->setToolTip(tr("Add one or more text files to the list" /* "向列表中添加一个或多个文本文件" */));
+    ui_fileSelect->setToolTip(tr("Add one or more text files to the list (Ctrl+O)" /* "向列表中添加一个或多个文本文件（Ctrl+O）" */));
     connect(ui_fileSelect, &QPushButton::clicked, this, &Widget::fileSelectSlot);
 
     ui_dirSelect = new QPushButton(tr("Add Folder..." /* "添加文件夹..." */), this);
-    ui_dirSelect->setToolTip(tr("Scan a folder recursively and add matching files" /* "递归扫描文件夹并添加匹配的文件" */));
+    ui_dirSelect->setToolTip(tr("Scan a folder recursively and add matching files (Ctrl+Shift+O)" /* "递归扫描文件夹并添加匹配的文件（Ctrl+Shift+O）" */));
     connect(ui_dirSelect, &QPushButton::clicked, this, &Widget::dirSelectSlot);
 
     ui_clearList = new QPushButton(tr("Clear List" /* "清空列表" */), this);
-    ui_clearList->setToolTip(tr("Remove all files from the list" /* "移除列表中的全部文件" */));
+    ui_clearList->setToolTip(tr("Remove all files from the list (Ctrl+L)" /* "移除列表中的全部文件（Ctrl+L）" */));
     connect(ui_clearList, &QPushButton::clicked, this, &Widget::onClearList);
 
     // 统一输出编码：主界面直接可设，不必再去表头右键菜单
@@ -123,8 +294,13 @@ void Widget::initToolBar()
     connect(ui_uniformOut, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &Widget::onUniformOutputChanged);
 
+    // 备份选项：常驻控件，替代每次转换前的那次提问
+    ui_backup = new QCheckBox(tr("Backup (.bak)" /* "备份（.bak）" */), this);
+    ui_backup->setChecked(true);
+    ui_backup->setToolTip(tr("Keep a copy of the original file before overwriting it" /* "覆盖前保留原始文件副本" */));
+
     ui_ConvertTo = new QPushButton(tr("Convert Now" /* "开始转换" */), this);
-    ui_ConvertTo->setToolTip(tr("Convert all files that need conversion" /* "转换所有需要转换的文件" */));
+    ui_ConvertTo->setToolTip(tr("Convert all files that need conversion (Ctrl+Enter)" /* "转换所有需要转换的文件（Ctrl+Enter）" */));
     ui_ConvertTo->setDefault(true);
     connect(ui_ConvertTo, &QPushButton::clicked, this, &Widget::convertToSlot);
 
@@ -139,6 +315,7 @@ void Widget::initToolBar()
     btnLayout->addStretch();
     btnLayout->addWidget(uniformLabel);
     btnLayout->addWidget(ui_uniformOut);
+    btnLayout->addWidget(ui_backup);
     btnLayout->addWidget(ui_ConvertTo);
     btnLayout->addWidget(ui_Exit);
 
@@ -148,13 +325,337 @@ void Widget::initToolBar()
     }
 }
 
+void Widget::initFilterBar()
+{
+    ui_search = new QLineEdit(this);
+    ui_search->setPlaceholderText(tr("Filter by file name or path" /* "按文件名或路径筛选" */));
+    ui_search->setClearButtonEnabled(true);
+    ui_search->setToolTip(tr("Ctrl+F to focus, Esc to clear" /* "Ctrl+F 聚焦，Esc 清除" */));
+    connect(ui_search, &QLineEdit::textChanged, this, &Widget::onFilterChanged);
+
+    ui_statusFilter = new QComboBox(this);
+    ui_statusFilter->addItem(tr("All statuses" /* "全部状态" */), -1);
+    ui_statusFilter->addItem(tr("Ready" /* "待转换" */), int(StatusPending));
+    ui_statusFilter->addItem(tr("No change" /* "无需转换" */), int(StatusSkipped));
+    ui_statusFilter->addItem(tr("Needs encoding" /* "待指定编码" */), int(StatusUnknown));
+    ui_statusFilter->addItem(tr("Converted" /* "已转换" */), int(StatusDone));
+    ui_statusFilter->addItem(tr("Failed" /* "失败" */), int(StatusFailed));
+    ui_statusFilter->setMinimumWidth(120);
+    connect(ui_statusFilter, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &Widget::onFilterChanged);
+
+    QHBoxLayout* filterLayout = new QHBoxLayout();
+    filterLayout->setSpacing(8);
+    filterLayout->addWidget(ui_search, 1);
+    filterLayout->addWidget(ui_statusFilter);
+
+    QVBoxLayout* mainLayout = qobject_cast<QVBoxLayout*>(this->layout());
+    if (mainLayout) {
+        // 插到工具栏之后、表格之前
+        mainLayout->insertLayout(1, filterLayout);
+    }
+}
+
+void Widget::addShortcut(const QKeySequence& key, void (Widget::*slot)())
+{
+    QShortcut* sc = new QShortcut(key, this);
+    sc->setContext(Qt::WindowShortcut);
+    connect(sc, &QShortcut::activated, this, slot);
+}
+
+void Widget::initShortcuts()
+{
+    addShortcut(QKeySequence::Open, &Widget::fileSelectSlot);                       // Ctrl+O
+    addShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+O")), &Widget::dirSelectSlot);
+    addShortcut(QKeySequence(QStringLiteral("Ctrl+Return")), &Widget::convertToSlot); // Ctrl+Enter
+    addShortcut(QKeySequence(QStringLiteral("Ctrl+L")), &Widget::onClearList);
+    addShortcut(QKeySequence::Find, &Widget::focusSearchField);                      // Ctrl+F
+
+    // Delete 只在表格获得焦点时生效，避免抢走搜索框里的删除键
+    QShortcut* del = new QShortcut(QKeySequence::Delete, ui_fileTable);
+    del->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(del, &QShortcut::activated, this, &Widget::onRemoveSelected);
+
+    // Esc 在搜索框内清空筛选
+    QShortcut* esc = new QShortcut(QKeySequence(Qt::Key_Escape), ui_search);
+    esc->setContext(Qt::WidgetShortcut);
+    connect(esc, &QShortcut::activated, this, [this]() {
+        ui_search->clear();
+        ui_statusFilter->setCurrentIndex(0);
+    });
+}
+
+void Widget::focusSearchField()
+{
+    ui_search->setFocus(Qt::ShortcutFocusReason);
+    ui_search->selectAll();
+}
+
+// ==================== 设置持久化 ====================
+
+void Widget::loadSettings()
+{
+    QSettings settings;
+
+    m_lastDir        = settings.value(QStringLiteral("paths/lastDir")).toString();
+    m_lastExtensions = settings.value(QStringLiteral("paths/extensions")).toStringList();
+    m_lastTypeIndexes.clear();
+    for (const QVariant& v : settings.value(QStringLiteral("paths/typeIndexes")).toList()) {
+        m_lastTypeIndexes.append(v.toInt());
+    }
+
+    const QByteArray geometry = settings.value(QStringLiteral("ui/geometry")).toByteArray();
+    if (!geometry.isEmpty()) {
+        restoreGeometry(geometry);
+    }
+    else {
+        resize(900, 600);
+    }
+
+    const QByteArray headerState = settings.value(QStringLiteral("ui/header")).toByteArray();
+    if (!headerState.isEmpty()) {
+        ui_fileTable->horizontalHeader()->restoreState(headerState);
+    }
+
+    ui_backup->setChecked(settings.value(QStringLiteral("ui/backup"), true).toBool());
+
+    // 统一输出：记住上次选择，但仍保留首项占位
+    const QString out = settings.value(QStringLiteral("ui/outputEncoding")).toString();
+    if (!out.isEmpty()) {
+        int index = ui_uniformOut->findText(out);
+        if (index > 0) {
+            ui_uniformOut->setCurrentIndex(index);
+        }
+    }
+}
+
+void Widget::saveSettings()
+{
+    QSettings settings;
+    settings.setValue(QStringLiteral("ui/geometry"), saveGeometry());
+    settings.setValue(QStringLiteral("ui/header"),
+                      ui_fileTable->horizontalHeader()->saveState());
+    settings.setValue(QStringLiteral("ui/backup"), ui_backup->isChecked());
+    settings.setValue(QStringLiteral("ui/outputEncoding"), uniformOutputEncoding());
+    settings.setValue(QStringLiteral("paths/lastDir"), m_lastDir);
+    settings.setValue(QStringLiteral("paths/extensions"), m_lastExtensions);
+    QVariantList typeIndexes;
+    for (int index : m_lastTypeIndexes) {
+        typeIndexes.append(index);
+    }
+    settings.setValue(QStringLiteral("paths/typeIndexes"), typeIndexes);
+}
+
+void Widget::closeEvent(QCloseEvent* event)
+{
+    saveSettings();
+    QWidget::closeEvent(event);
+}
+
+// ==================== 拖拽 ====================
+
+void Widget::dragEnterEvent(QDragEnterEvent* event)
+{
+    if (event->mimeData()->hasUrls()) {
+        event->acceptProposedAction();
+    }
+}
+
+void Widget::dragMoveEvent(QDragMoveEvent* event)
+{
+    if (event->mimeData()->hasUrls()) {
+        event->acceptProposedAction();
+    }
+}
+
+void Widget::dropEvent(QDropEvent* event)
+{
+    if (!event->mimeData()->hasUrls()) {
+        return;
+    }
+
+    QStringList paths;
+    for (const QUrl& url : event->mimeData()->urls()) {
+        if (url.isLocalFile()) {
+            paths.append(url.toLocalFile());
+        }
+    }
+
+    event->acceptProposedAction();
+
+    if (paths.isEmpty()) {
+        return;
+    }
+    addPaths(paths);
+}
+
+void Widget::addPaths(const QStringList& paths)
+{
+    if (m_busy) {
+        return;
+    }
+
+    // 拖拽入口：先清掉可能残留的取消标志与累积状态
+    resetProgressDialog();
+    m_pendingFiles.clear();
+    m_pendingDirs.clear();
+    m_fromDrop = true;
+
+    for (const QString& path : paths) {
+        QFileInfo info(path);
+        if (info.isDir()) {
+            m_pendingDirs.append(info.absoluteFilePath());
+        }
+        else if (info.isFile()) {
+            m_pendingFiles.append(info.absoluteFilePath());
+        }
+    }
+
+    if (!m_pendingDirs.isEmpty()) {
+        startNextPendingDirScan();
+    }
+    else {
+        flushPendingPaths();
+    }
+}
+
+void Widget::startNextPendingDirScan()
+{
+    if (m_pendingDirs.isEmpty()) {
+        m_fromDrop = false;
+        flushPendingPaths();
+        return;
+    }
+
+    const QString dir = m_pendingDirs.takeFirst();
+    QStringList extensions = m_lastExtensions;
+    if (extensions.isEmpty()) {
+        extensions = allSupportedExtensions();
+    }
+
+    // 拖拽路径只扫描、不询问，扫描完成后回到 startNextPendingDirScan 继续下一个目录
+    startFileScanning(dir, extensions);
+}
+
+void Widget::flushPendingPaths()
+{
+    QStringList unique;
+    QSet<QString> seen;
+    int duplicates = 0;
+
+    for (const QString& file : m_pendingFiles) {
+        const QString key = normalizedPath(file);
+        if (seen.contains(key) || isDuplicatePath(file)) {
+            ++duplicates;
+            continue;
+        }
+        seen.insert(key);
+        unique.append(file);
+    }
+
+    m_pendingFiles.clear();
+    m_pendingDirs.clear();
+    m_fromDrop = false;
+
+    if (unique.isEmpty()) {
+        if (duplicates > 0) {
+            QMessageBox::information(this, tr("Info" /* "提示" */),
+                tr("%1 dropped file(s) are already in the list." /* "拖入的 %1 个文件已在列表中。" */)
+                    .arg(duplicates));
+        }
+        updateStatusBar();
+        updateActionStates();
+        return;
+    }
+
+    startEncodingDetection(unique);
+}
+
+// ==================== 筛选 ====================
+
+void Widget::onFilterChanged()
+{
+    FileFilterProxyModel* proxy = static_cast<FileFilterProxyModel*>(ui_proxyModel);
+    if (!proxy) {
+        return;
+    }
+
+    proxy->setTextFilter(ui_search->text());
+    proxy->setStatusFilter(ui_statusFilter->currentData().toInt());
+    updateStatusBar();
+}
+
+void Widget::refreshFilterView()
+{
+    FileFilterProxyModel* proxy = static_cast<FileFilterProxyModel*>(ui_proxyModel);
+    if (proxy) {
+        proxy->refresh();
+    }
+    updateStatusBar();
+}
+
+// ==================== 选择与行映射 ====================
+
+QVector<int> Widget::selectedSourceRows() const
+{
+    QVector<int> rows;
+    if (!ui_fileTable || !ui_fileTable->selectionModel()) {
+        return rows;
+    }
+
+    QSet<int> unique;
+    for (const QModelIndex& index : ui_fileTable->selectionModel()->selectedIndexes()) {
+        const QModelIndex source = ui_proxyModel->mapToSource(index);
+        if (source.isValid()) {
+            unique.insert(source.row());
+        }
+    }
+
+    rows.reserve(unique.size());
+    for (int row : unique) {
+        rows.append(row);
+    }
+    std::sort(rows.begin(), rows.end());
+    return rows;
+}
+
+int Widget::currentSourceRow() const
+{
+    if (!ui_fileTable) {
+        return -1;
+    }
+    const QModelIndex current = ui_fileTable->selectionModel()->currentIndex();
+    if (!current.isValid()) {
+        return -1;
+    }
+    const QModelIndex source = ui_proxyModel->mapToSource(current);
+    return source.isValid() ? source.row() : -1;
+}
+
+void Widget::removeSourceRows(QVector<int> rows)
+{
+    std::sort(rows.begin(), rows.end(), std::greater<int>());
+    for (int row : rows) {
+        if (row >= 0 && row < ui_fileModel->rowCount()) {
+            ui_fileModel->removeRow(row);
+        }
+    }
+    refreshFilterView();
+    updateActionStates();
+}
+
+// ==================== 文件选择 ====================
+
 void Widget::fileSelectSlot()
 {
+    const QString startDir = m_lastDir.isEmpty() ? QString() : m_lastDir;
     QStringList filenames = QFileDialog::getOpenFileNames(
-        this, tr("Select Files" /* "选择文件" */));
+        this, tr("Select Files" /* "选择文件" */), startDir);
     if (filenames.isEmpty()) {
         return;
     }
+
+    m_lastDir = QFileInfo(filenames.first()).absolutePath();
 
     QStringList newFiles;
     int duplicates = 0;
@@ -166,28 +667,25 @@ void Widget::fileSelectSlot()
         newFiles.append(f);
     }
 
-    if (!newFiles.isEmpty()) {
-        addToFileModel(newFiles);
-    }
-
     if (duplicates > 0) {
         QMessageBox::information(this, tr("Info" /* "提示" */),
             tr("%1 file(s) are already in the list and were skipped." /* "有 %1 个文件已在列表中，已跳过。" */)
                 .arg(duplicates));
     }
+
+    if (!newFiles.isEmpty()) {
+        // 走异步检测通道：文件多时不会卡住界面
+        resetProgressDialog();
+        startEncodingDetection(newFiles);
+        return;
+    }
+
     updateStatusBar();
     updateActionStates();
 }
 
-void Widget::dirSelectSlot()
+QVector<QPair<QString, QStringList>> Widget::fileTypeCatalog()
 {
-    // 选择文件夹
-    QString dirPath = QFileDialog::getExistingDirectory(this, tr("Select Folder" /* "选择文件夹" */));
-    if (dirPath.isEmpty()) {
-        return;
-    }
-
-    // 定义常用文本文件类型（格式：显示名称, 扩展名列表）
     QVector<QPair<QString, QStringList>> fileTypes = {
         {tr("C/C++ Source Code" /* "C/C++ 源代码" */), {"c", "cpp", "cc", "cxx", "h", "hpp", "hxx"}},
         {tr("HTML Source Code" /* "HTML 源代码" */), {"html", "htm"}},
@@ -214,6 +712,35 @@ void Widget::dirSelectSlot()
         {tr("Kotlin Files" /* "Kotlin 文件" */), {"kt", "kts"}},
         {tr("All Source Files" /* "所有源代码文件" */), {"c", "cpp", "cc", "cxx", "h", "hpp", "hxx", "java", "py", "js", "go", "rs", "cs", "php", "rb", "swift", "kt"}}
     };
+    return fileTypes;
+}
+
+QStringList Widget::allSupportedExtensions()
+{
+    QStringList all;
+    for (const auto& type : fileTypeCatalog()) {
+        for (const QString& ext : type.second) {
+            if (!all.contains(ext)) {
+                all.append(ext);
+            }
+        }
+    }
+    return all;
+}
+
+void Widget::dirSelectSlot()
+{
+    // 选择文件夹
+    const QString startDir = m_lastDir.isEmpty() ? QString() : m_lastDir;
+    QString dirPath = QFileDialog::getExistingDirectory(this, tr("Select Folder" /* "选择文件夹" */), startDir);
+    if (dirPath.isEmpty()) {
+        return;
+    }
+
+    m_lastDir = dirPath;
+
+    // 定义常用文本文件类型（格式：显示名称, 扩展名列表）
+    const QVector<QPair<QString, QStringList>> fileTypes = fileTypeCatalog();
 
     // 创建文件类型选择对话框
     QDialog dialog(this);
@@ -226,10 +753,14 @@ void Widget::dirSelectSlot()
     QListWidget* listWidget = new QListWidget(&dialog);
     listWidget->setSelectionMode(QAbstractItemView::MultiSelection);
 
-    for (const auto& type : fileTypes) {
+    for (int i = 0; i < fileTypes.size(); ++i) {
+        const auto& type = fileTypes.at(i);
         QListWidgetItem* item = new QListWidgetItem(type.first, listWidget);
         item->setData(Qt::UserRole, type.second);  // 存储扩展名列表
-        item->setCheckState(Qt::Checked);  // 默认全选
+        // 按序号还原上次勾选；没有记录时默认全选
+        const bool checked = m_lastTypeIndexes.isEmpty()
+                             || m_lastTypeIndexes.contains(i);
+        item->setCheckState(checked ? Qt::Checked : Qt::Unchecked);
     }
 
     // 全选/取消全选按钮
@@ -270,11 +801,13 @@ void Widget::dirSelectSlot()
 
     // 收集选中的扩展名
     QStringList selectedExtensions;
+    m_lastTypeIndexes.clear();
     for (int i = 0; i < listWidget->count(); ++i) {
         QListWidgetItem* item = listWidget->item(i);
         if (item->checkState() == Qt::Checked) {
             QStringList extensions = item->data(Qt::UserRole).toStringList();
             selectedExtensions.append(extensions);
+            m_lastTypeIndexes.append(i);
         }
     }
 
@@ -283,6 +816,8 @@ void Widget::dirSelectSlot()
                              tr("Please select at least one file type." /* "请至少选择一种文件类型。" */));
         return;
     }
+
+    m_lastExtensions = selectedExtensions;
 
     // 启动后台文件扫描任务
     startFileScanning(dirPath, selectedExtensions);
@@ -296,10 +831,10 @@ void Widget::convertToSlot()
 
 bool Widget::isDuplicatePath(const QString& filePath) const
 {
-    const QString key = QDir::cleanPath(QFileInfo(filePath).absoluteFilePath());
+    const QString key = normalizedPath(filePath);
     for (int row = 0; row < ui_fileModel->rowCount(); ++row) {
         QStandardItem* item = ui_fileModel->item(row, COL_FULLPATH);
-        if (item && QDir::cleanPath(QFileInfo(item->text()).absoluteFilePath()) == key) {
+        if (item && normalizedPath(item->text()) == key) {
             return true;
         }
     }
@@ -390,7 +925,7 @@ void Widget::applyUniformOutput(const QString& encoding)
             setRowStatus(row, StatusPending);
         }
     }
-    updateStatusBar();
+    refreshFilterView();
     updateActionStates();
 }
 
@@ -435,147 +970,6 @@ void Widget::onSelectionChanged()
     updateActionStates();
 }
 
-void Widget::addToFileModel(QStringList filenames)
-{
-    CharsetDetector det;
-    const QString defaultOut = uniformOutputEncoding();
-    const QString outEncode = defaultOut.isEmpty() ? QStringLiteral("UTF-8") : defaultOut;
-
-    ui_fileTable->setSortingEnabled(false);
-
-    for (auto& filename : filenames) {
-        QFile file(filename);
-        if (!file.open(QFile::ReadOnly)) {
-            qDebug() << "Open file failed " << filename;
-            continue;
-        }
-        qint64  filesize = file.size();
-        QString encode   = det.detectFile(file);
-        file.close();
-
-        const bool unknown = (encode.isEmpty() || encode == QLatin1String("unknow"));
-
-        QList<QStandardItem*> items;
-        items.append(new QStandardItem(QFileInfo(filename).fileName()));
-        items.back()->setToolTip(filename);
-
-        items.append(new QStandardItem(formatSize(filesize)));
-        items[1]->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
-
-        // 未知编码交由状态列表达，不再直接显示原始标记
-        items.append(new QStandardItem(unknown ? tr("Unknown" /* "未知" */) : encode));
-
-        // 输出编码默认 UTF-8，避免整表默认“无需转换”
-        items.append(new QStandardItem(outEncode));
-
-        QStandardItem* statusItem = new QStandardItem();
-        statusItem->setTextAlignment(Qt::AlignCenter);
-        items.append(statusItem);
-
-        // 保存完整路径到隐藏列
-        items.append(new QStandardItem(filename));
-
-        ui_fileModel->appendRow(items);
-
-        const int row = ui_fileModel->rowCount() - 1;
-        if (unknown) {
-            setRowStatus(row, StatusUnknown);
-        }
-        else if (encode == outEncode) {
-            setRowStatus(row, StatusSkipped);
-        }
-        else {
-            setRowStatus(row, StatusPending);
-        }
-    }
-}
-
-void Widget::initFileTable()
-{
-    ui_fileModel = new QStandardItemModel(this);
-    QStringList tableheader = {
-        tr("File Name" /* "文件名" */),
-        tr("Size" /* "大小" */),
-        tr("Encoding" /* "编码" */),
-        tr("Output Encoding" /* "输出编码" */),
-        tr("Status" /* "状态" */),
-        tr("Path" /* "路径" */)
-    };
-    for (int i = 0; i < tableheader.size(); ++i) {
-        QStandardItem* item = new QStandardItem(tableheader[i]);
-        ui_fileModel->setHorizontalHeaderItem(i, item);
-    }
-
-    ui_fileTable = new QTableView(this);
-    ui_fileTable->setModel(ui_fileModel);
-
-    ui_fileTable->setEditTriggers(QAbstractItemView::DoubleClicked
-                                  | QAbstractItemView::SelectedClicked
-                                  | QAbstractItemView::EditKeyPressed);
-    ui_fileTable->setSelectionBehavior(QAbstractItemView::SelectItems);
-    ui_fileTable->setSelectionMode(QAbstractItemView::ExtendedSelection);
-    ui_fileTable->setAlternatingRowColors(true);
-    ui_fileTable->verticalHeader()->setVisible(false);
-    ui_fileTable->setWordWrap(false);
-
-    // 排序先关闭，批量插入时避免逐行重排
-    ui_fileTable->setSortingEnabled(false);
-
-    ui_fileTable->setItemDelegateForColumn(COL_ENCODE, new ComboxDelegate(this, false));
-    ui_fileTable->setItemDelegateForColumn(COL_OUT_ENCODE, new ComboxDelegate(this, true));
-
-    // 表头右键菜单
-    QHeaderView* headerView = ui_fileTable->horizontalHeader();
-    headerView->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(headerView, &QHeaderView::customContextMenuRequested, this, &Widget::onHeaderContextMenu);
-
-    // 数据行右键菜单
-    ui_fileTable->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(ui_fileTable, &QTableView::customContextMenuRequested, this, &Widget::onTableContextMenu);
-
-    // 选中变化 -> 更新统计
-    connect(ui_fileTable->selectionModel(), &QItemSelectionModel::selectionChanged,
-            this, &Widget::onSelectionChanged);
-
-    // 隐藏完整路径列
-    ui_fileTable->setColumnHidden(COL_FULLPATH, true);
-
-    // 列宽策略：文件名列自适应拉伸，其余按内容/固定
-    headerView->setSectionResizeMode(COL_NAME, QHeaderView::Stretch);
-    headerView->setSectionResizeMode(COL_SIZE, QHeaderView::ResizeToContents);
-    headerView->setSectionResizeMode(COL_ENCODE, QHeaderView::Interactive);
-    headerView->setSectionResizeMode(COL_OUT_ENCODE, QHeaderView::Interactive);
-    headerView->setSectionResizeMode(COL_STATUS, QHeaderView::ResizeToContents);
-    headerView->setStretchLastSection(false);
-
-    ui_fileTable->setColumnWidth(COL_ENCODE, 130);
-    ui_fileTable->setColumnWidth(COL_OUT_ENCODE, 130);
-}
-
-void Widget::scanFilesRecursively(QDir dir, const QStringList& extensions, QStringList& fileList)
-{
-    // 设置过滤器，只列出文件和目录
-    dir.setFilter(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot);
-
-    // 获取当前目录下的所有条目
-    QFileInfoList entries = dir.entryInfoList();
-
-    for (const QFileInfo& entry : entries) {
-        if (entry.isDir()) {
-            // 递归处理子目录
-            QDir subDir(entry.absoluteFilePath());
-            scanFilesRecursively(subDir, extensions, fileList);
-        }
-        else if (entry.isFile()) {
-            // 检查文件扩展名是否匹配（不区分大小写）
-            QString ext = entry.suffix().toLower();
-            if (extensions.contains(ext)) {
-                fileList.append(entry.absoluteFilePath());
-            }
-        }
-    }
-}
-
 void Widget::onHeaderContextMenu(const QPoint& pos)
 {
     QHeaderView* header = ui_fileTable->horizontalHeader();
@@ -593,6 +987,9 @@ void Widget::onHeaderContextMenu(const QPoint& pos)
         QAction* action = menu.addAction(tr("Set Uniform Output Encoding" /* "统一设置输出编码" */));
         connect(action, &QAction::triggered, this, &Widget::onSetUniformOutEncode);
     }
+    else if (column == COL_NAME) {
+        menu.addAction(tr("Copy Full Path" /* "复制完整路径" */), this, &Widget::onCopyFilePath);
+    }
     else {
         return;
     }
@@ -607,14 +1004,21 @@ void Widget::onTableContextMenu(const QPoint& pos)
         return;
     }
 
-    QModelIndexList selectedIndexes = ui_fileTable->selectionModel()->selectedIndexes();
-    QSet<int> selectedRows;
+    // 右键落在未选中的行上时，先切换选中，避免操作错行
+    if (!ui_fileTable->selectionModel()->isSelected(index)) {
+        ui_fileTable->selectRow(index.row());
+    }
+
+    const QVector<int> rows = selectedSourceRows();
+    const int selectedCount = rows.size();
+    if (selectedCount == 0) {
+        return;
+    }
+
     QSet<int> selectedColumns;
-    for (const auto& idx : selectedIndexes) {
-        selectedRows.insert(idx.row());
+    for (const QModelIndex& idx : ui_fileTable->selectionModel()->selectedIndexes()) {
         selectedColumns.insert(idx.column());
     }
-    int selectedCount = selectedRows.size();
 
     QMenu menu(this);
 
@@ -643,10 +1047,11 @@ void Widget::onTableContextMenu(const QPoint& pos)
         connect(copyPathAction, &QAction::triggered, this, &Widget::onCopyFilePath);
         connect(removeAction, &QAction::triggered, this, &Widget::onRemoveSelected);
     }
-    else if (selectedCount > 1) {
+    else {
         QAction* removeAction = menu.addAction(
             tr("Remove %1 Selected Files" /* "移除选中的 %1 个文件" */).arg(selectedCount));
         connect(removeAction, &QAction::triggered, this, &Widget::onRemoveSelected);
+        menu.addAction(tr("Copy Full Path" /* "复制完整路径" */), this, &Widget::onCopyFilePath);
     }
 
     if (!menu.isEmpty()) {
@@ -706,20 +1111,12 @@ void Widget::onSetSelectedEncode()
 
     if (dialog.exec() == QDialog::Accepted) {
         QString selectedEncoding = comboBox->currentText();
-        QModelIndexList selectedIndexes = ui_fileTable->selectionModel()->selectedIndexes();
-        QSet<int> rows;
-        for (const QModelIndex& index : selectedIndexes) {
-            rows.insert(index.row());
-        }
+
         // 没有选中任何单元格时作用于全部行（表头菜单入口）
-        QVector<int> targets;
-        if (rows.isEmpty()) {
-            for (int row = 0; row < ui_fileModel->rowCount(); ++row) {
-                targets.append(row);
-            }
-        }
-        else {
-            for (int row : rows) {
+        QVector<int> targets = selectedSourceRows();
+        if (targets.isEmpty()) {
+            const int total = ui_fileModel->rowCount();
+            for (int row = 0; row < total; ++row) {
                 targets.append(row);
             }
         }
@@ -729,11 +1126,15 @@ void Widget::onSetSelectedEncode()
             if (item) {
                 item->setText(selectedEncoding);
             }
+            QStandardItem* statusItem = ui_fileModel->item(row, COL_STATUS);
+            if (statusItem) {
+                statusItem->setData(false, ROLE_UNREADABLE);
+            }
             QStandardItem* outItem = ui_fileModel->item(row, COL_OUT_ENCODE);
             const QString out = outItem ? outItem->text() : QString();
             setRowStatus(row, selectedEncoding == out ? StatusSkipped : StatusPending);
         }
-        updateStatusBar();
+        refreshFilterView();
         updateActionStates();
     }
 }
@@ -759,19 +1160,11 @@ void Widget::onSetSelectedOutEncode()
 
     if (dialog.exec() == QDialog::Accepted) {
         QString selectedEncoding = comboBox->currentText();
-        QModelIndexList selectedIndexes = ui_fileTable->selectionModel()->selectedIndexes();
-        QSet<int> rows;
-        for (const QModelIndex& index : selectedIndexes) {
-            rows.insert(index.row());
-        }
-        QVector<int> targets;
-        if (rows.isEmpty()) {
-            for (int row = 0; row < ui_fileModel->rowCount(); ++row) {
-                targets.append(row);
-            }
-        }
-        else {
-            for (int row : rows) {
+
+        QVector<int> targets = selectedSourceRows();
+        if (targets.isEmpty()) {
+            const int total = ui_fileModel->rowCount();
+            for (int row = 0; row < total; ++row) {
                 targets.append(row);
             }
         }
@@ -786,18 +1179,18 @@ void Widget::onSetSelectedOutEncode()
                 setRowStatus(row, fromItem->text() == selectedEncoding ? StatusSkipped : StatusPending);
             }
         }
-        updateStatusBar();
+        refreshFilterView();
         updateActionStates();
     }
 }
 
 void Widget::onOpenFileLocation()
 {
-    QModelIndex index = ui_fileTable->selectionModel()->currentIndex();
-    if (!index.isValid()) {
+    const int row = currentSourceRow();
+    if (row < 0) {
         return;
     }
-    QStandardItem* fullPathItem = ui_fileModel->item(index.row(), COL_FULLPATH);
+    QStandardItem* fullPathItem = ui_fileModel->item(row, COL_FULLPATH);
     if (!fullPathItem) {
         return;
     }
@@ -816,11 +1209,11 @@ void Widget::onOpenFileLocation()
 
 void Widget::onOpenWithNotepad()
 {
-    QModelIndex index = ui_fileTable->selectionModel()->currentIndex();
-    if (!index.isValid()) {
+    const int row = currentSourceRow();
+    if (row < 0) {
         return;
     }
-    QStandardItem* fullPathItem = ui_fileModel->item(index.row(), COL_FULLPATH);
+    QStandardItem* fullPathItem = ui_fileModel->item(row, COL_FULLPATH);
     if (!fullPathItem) {
         return;
     }
@@ -831,26 +1224,16 @@ void Widget::onOpenWithNotepad()
 
 void Widget::onCopyFilePath()
 {
-    QModelIndexList selectedIndexes = ui_fileTable->selectionModel()->selectedIndexes();
-    QSet<int> rows;
-    for (const QModelIndex& index : selectedIndexes) {
-        rows.insert(index.row());
-    }
+    QVector<int> rows = selectedSourceRows();
     if (rows.isEmpty()) {
-        QModelIndex index = ui_fileTable->selectionModel()->currentIndex();
-        if (index.isValid()) {
-            rows.insert(index.row());
+        const int row = currentSourceRow();
+        if (row >= 0) {
+            rows.append(row);
         }
     }
 
-    QVector<int> sorted;
-    for (int row : rows) {
-        sorted.append(row);
-    }
-    std::sort(sorted.begin(), sorted.end());
-
     QStringList paths;
-    for (int row : sorted) {
+    for (int row : rows) {
         QStandardItem* item = ui_fileModel->item(row, COL_FULLPATH);
         if (item) {
             paths.append(item->text());
@@ -865,18 +1248,11 @@ void Widget::onCopyFilePath()
 
 void Widget::onRemoveSelected()
 {
-    QModelIndexList selectedIndexes = ui_fileTable->selectionModel()->selectedIndexes();
-
-    // 从后往前删除，避免索引变化
-    std::set<int> rows;
-    for (const QModelIndex& index : selectedIndexes) {
-        rows.insert(index.row());
+    const QVector<int> rows = selectedSourceRows();
+    if (rows.isEmpty()) {
+        return;
     }
-    for (auto it = rows.rbegin(); it != rows.rend(); it++) {
-        ui_fileModel->removeRow(*it);
-    }
-    updateStatusBar();
-    updateActionStates();
+    removeSourceRows(rows);
 }
 
 QString Widget::askUnknownEncoding(int count)
@@ -946,19 +1322,48 @@ void Widget::onFileScanCompleted(const QStringList& files)
     hideProgressDialog();
     setUiBusy(false);
 
-    if (files.isEmpty()) {
-        if (m_cancelFlag.loadRelaxed() != 0) {
-            QMessageBox::information(this, tr("Info" /* "提示" */),
-                                     tr("File scanning was cancelled." /* "文件扫描已取消。" */));
-        }
-        else {
-            QMessageBox::information(this, tr("Info" /* "提示" */),
-                                     tr("No files found matching the selected types." /* "未找到匹配所选类型的文件。" */));
-        }
+    // 取消：清空所有累积状态
+    if (m_cancelFlag && m_cancelFlag->loadRelaxed() != 0) {
+        m_pendingFiles.clear();
+        m_pendingDirs.clear();
+        m_fromDrop = false;
+        if (m_cancelFlag) { m_cancelFlag->storeRelaxed(0); }
+        QMessageBox::information(this, tr("Info" /* "提示" */),
+                                 tr("File scanning was cancelled." /* "文件扫描已取消。" */));
+        updateStatusBar();
+        updateActionStates();
         return;
     }
 
-    // 过滤已在列表中的文件，避免重复
+    if (m_fromDrop) {
+        // 拖拽：多个目录串行扫描，全部扫完再统一去重并检测
+        m_pendingFiles.append(files);
+        if (!m_pendingDirs.isEmpty()) {
+            startNextPendingDirScan();
+            return;
+        }
+        if (m_pendingFiles.isEmpty()) {
+            m_fromDrop = false;
+            QMessageBox::information(this, tr("Info" /* "提示" */),
+                                     tr("No files found matching the selected types." /* "未找到匹配所选类型的文件。" */));
+            updateStatusBar();
+            updateActionStates();
+            return;
+        }
+        resetProgressDialog();
+        flushPendingPaths();
+        return;
+    }
+
+    // 文件夹按钮流程：扫描完直接进入检测
+    if (files.isEmpty()) {
+        QMessageBox::information(this, tr("Info" /* "提示" */),
+                                 tr("No files found matching the selected types." /* "未找到匹配所选类型的文件。" */));
+        updateStatusBar();
+        updateActionStates();
+        return;
+    }
+
     QStringList fresh;
     int duplicates = 0;
     for (const QString& f : files) {
@@ -973,6 +1378,8 @@ void Widget::onFileScanCompleted(const QStringList& files)
         QMessageBox::information(this, tr("Info" /* "提示" */),
             tr("All %1 matching file(s) are already in the list." /* "匹配到的 %1 个文件都已在列表中。" */)
                 .arg(duplicates));
+        updateStatusBar();
+        updateActionStates();
         return;
     }
 
@@ -985,6 +1392,12 @@ void Widget::onFileScanError(const QString& error)
     hideProgressDialog();
     setUiBusy(false);
     QMessageBox::critical(this, tr("Error" /* "错误" */), error);
+
+    m_pendingFiles.clear();
+    m_pendingDirs.clear();
+    m_fromDrop = false;
+    updateStatusBar();
+    updateActionStates();
 }
 
 // ==================== 编码检测相关的槽 ====================
@@ -1030,14 +1443,6 @@ void Widget::onEncodingDetected(const FileEncodingResult& result)
         updateProgressDialog(m_processedFiles, m_totalFilesToProcess,
                              tr("Detecting: %1" /* "正在检测：%1" */).arg(QFileInfo(result.filePath).fileName()));
     }
-
-    if (m_processedFiles >= m_totalFilesToProcess) {
-        hideProgressDialog();
-        m_cancelFlag.storeRelaxed(0);
-        setUiBusy(false);
-        updateStatusBar();
-        updateActionStates();
-    }
 }
 
 void Widget::onEncodingDetectError(const QString& filePath, const QString& error)
@@ -1058,6 +1463,7 @@ void Widget::onEncodingDetectError(const QString& filePath, const QString& error
 
     QStandardItem* statusItem = new QStandardItem();
     statusItem->setTextAlignment(Qt::AlignCenter);
+    statusItem->setData(true, ROLE_UNREADABLE);
     items.append(statusItem);
     items.append(new QStandardItem(filePath));
 
@@ -1067,12 +1473,31 @@ void Widget::onEncodingDetectError(const QString& filePath, const QString& error
     recordFailure(filePath, error);
 
     m_processedFiles++;
-    if (m_processedFiles >= m_totalFilesToProcess) {
-        hideProgressDialog();
-        m_cancelFlag.storeRelaxed(0);
-        setUiBusy(false);
-        updateStatusBar();
-        updateActionStates();
+}
+
+void Widget::onDetectTaskFinished()
+{
+    // 用任务结束计数收尾：取消时 worker 不发结果，单看 processedFiles 永远到不了总数
+    m_finishedTaskCount++;
+
+    if (m_finishedTaskCount < m_totalFilesToProcess) {
+        return;
+    }
+
+    hideProgressDialog();
+    if (m_cancelFlag) { m_cancelFlag->storeRelaxed(0); }
+    setUiBusy(false);
+    ui_fileTable->setSortingEnabled(true);
+    refreshFilterView();
+    updateActionStates();
+
+    if (m_processedFiles < m_totalFilesToProcess) {
+        ui_statusBar->setToolTip(
+            tr("%1 file(s) were not detected because the operation was cancelled." /* "有 %1 个文件因操作被取消而未检测。" */)
+                .arg(m_totalFilesToProcess - m_processedFiles));
+    }
+    else {
+        ui_statusBar->setToolTip(QString());
     }
 }
 
@@ -1103,41 +1528,56 @@ void Widget::onFileConvertProgress(int successCount, int failCount, const QStrin
                              m_totalFilesToProcess,
                              tr("Converting: %1" /* "正在转换：%1" */).arg(QFileInfo(currentFile).fileName()));
     }
+}
 
-    if (m_conversionSuccessCount + m_conversionFailCount >= m_totalFilesToProcess) {
-        hideProgressDialog();
-        setUiBusy(false);
+void Widget::onConvertTaskFinished()
+{
+    m_finishedTaskCount++;
 
-        QString message = tr("Conversion completed:" /* "转换完成：" */) + "\n";
-        message += tr("Success: %1 file(s)" /* "成功：%1 个文件" */).arg(m_conversionSuccessCount) + "\n";
-        message += tr("Failed: %1 file(s)" /* "失败：%1 个文件" */).arg(m_conversionFailCount);
-
-        if (!m_failures.isEmpty()) {
-            message += "\n\n";
-            message += tr("Failed files:" /* "失败文件：" */) + "\n";
-            message += failureReport();
-        }
-
-        QMessageBox box(this);
-        box.setWindowTitle(tr("Conversion Result" /* "转换结果" */));
-        box.setIcon(m_failures.isEmpty() ? QMessageBox::Information : QMessageBox::Warning);
-        box.setText(message);
-        box.setTextInteractionFlags(Qt::TextSelectableByMouse);
-
-        QPushButton* copyBtn = nullptr;
-        if (!m_failures.isEmpty()) {
-            copyBtn = box.addButton(tr("Copy Report" /* "复制报告" */), QMessageBox::ActionRole);
-        }
-        box.addButton(QMessageBox::Ok);
-        box.exec();
-        if (copyBtn && box.clickedButton() == copyBtn) {
-            QApplication::clipboard()->setText(message);
-        }
-
-        m_cancelFlag.storeRelaxed(0);
-        updateStatusBar();
-        updateActionStates();
+    if (m_finishedTaskCount < m_totalFilesToProcess) {
+        return;
     }
+
+    hideProgressDialog();
+    setUiBusy(false);
+    refreshFilterView();
+    updateActionStates();
+
+    const int cancelled = m_totalFilesToProcess - (m_conversionSuccessCount + m_conversionFailCount);
+
+    QString message = tr("Conversion completed:" /* "转换完成：" */) + "\n";
+    message += tr("Success: %1 file(s)" /* "成功：%1 个文件" */).arg(m_conversionSuccessCount) + "\n";
+    message += tr("Failed: %1 file(s)" /* "失败：%1 个文件" */).arg(m_conversionFailCount);
+    if (cancelled > 0) {
+        message += "\n";
+        message += tr("Cancelled: %1 file(s)" /* "已取消：%1 个文件" */).arg(cancelled);
+    }
+
+    if (!m_failures.isEmpty()) {
+        message += "\n\n";
+        message += tr("Failed files:" /* "失败文件：" */) + "\n";
+        message += failureReport();
+    }
+
+    QMessageBox box(this);
+    box.setWindowTitle(tr("Conversion Result" /* "转换结果" */));
+    box.setIcon(m_failures.isEmpty() ? QMessageBox::Information : QMessageBox::Warning);
+    box.setText(message);
+    box.setTextInteractionFlags(Qt::TextSelectableByMouse);
+
+    QPushButton* copyBtn = nullptr;
+    if (!m_failures.isEmpty()) {
+        copyBtn = box.addButton(tr("Copy Report" /* "复制报告" */), QMessageBox::ActionRole);
+    }
+    box.addButton(QMessageBox::Ok);
+    box.exec();
+    if (copyBtn && box.clickedButton() == copyBtn) {
+        QApplication::clipboard()->setText(message);
+    }
+
+    if (m_cancelFlag) { m_cancelFlag->storeRelaxed(0); }
+    refreshFilterView();
+    updateActionStates();
 }
 
 void Widget::onFileConvertCompleted(int successCount, int failCount)
@@ -1157,7 +1597,7 @@ void Widget::onFileConvertError(const QString& filePath, const QString& error)
 
 void Widget::onProgressDialogCanceled()
 {
-    m_cancelFlag.storeRelaxed(1);
+    if (m_cancelFlag) { m_cancelFlag->storeRelaxed(1); }
 }
 
 void Widget::showProgressDialog(const QString& title)
@@ -1198,13 +1638,13 @@ void Widget::resetProgressDialog()
     m_processedFiles = 0;
     m_conversionSuccessCount = 0;
     m_conversionFailCount = 0;
+    m_finishedTaskCount = 0;
     m_failures.clear();
-    m_cancelFlag.storeRelaxed(0);
 }
 
 void Widget::updateStatusBar()
 {
-    int total = ui_fileModel ? ui_fileModel->rowCount() : 0;
+    const int total = ui_fileModel ? ui_fileModel->rowCount() : 0;
     int pending = 0, skipped = 0, done = 0, failed = 0, unknown = 0;
     for (int row = 0; row < total; ++row) {
         switch (rowStatus(row)) {
@@ -1216,15 +1656,8 @@ void Widget::updateStatusBar()
         }
     }
 
-    int selectedRows = 0;
-    if (ui_fileTable && ui_fileTable->selectionModel()) {
-        QSet<int> rows;
-        const auto indexes = ui_fileTable->selectionModel()->selectedIndexes();
-        for (const auto& index : indexes) {
-            rows.insert(index.row());
-        }
-        selectedRows = rows.size();
-    }
+    const int visible = ui_proxyModel ? ui_proxyModel->rowCount() : total;
+    const int selectedRows = selectedSourceRows().size();
 
     QString text = tr("Total: %1" /* "共 %1 个" */).arg(total);
     text += "   ·   " + tr("To convert: %1" /* "待转换 %1" */).arg(pending);
@@ -1239,6 +1672,9 @@ void Widget::updateStatusBar()
     }
     if (failed > 0) {
         text += "   ·   " + tr("Failed: %1" /* "失败 %1" */).arg(failed);
+    }
+    if (visible != total) {
+        text += "   ·   " + tr("Shown: %1" /* "显示 %1" */).arg(visible);
     }
     if (selectedRows > 0) {
         text += "   ·   " + tr("Selected: %1" /* "已选中 %1" */).arg(selectedRows);
@@ -1269,6 +1705,9 @@ void Widget::updateActionStates()
     if (ui_uniformOut) {
         ui_uniformOut->setEnabled(hasFiles && !m_busy);
     }
+    if (ui_backup) {
+        ui_backup->setEnabled(!m_busy);
+    }
 }
 
 void Widget::setUiBusy(bool busy)
@@ -1287,13 +1726,27 @@ void Widget::setUiBusy(bool busy)
 
 // ==================== 多线程任务方法 ====================
 
+void Widget::beginNewJob()
+{
+    // 上一批 worker 可能还在退出过程中：先把旧标志置为已取消，再换用全新的标志。
+    // 共享指针保证旧 worker 手里的标志不会悬垂，新一轮也不会把旧 worker 重新"复活"。
+    if (m_cancelFlag) {
+        m_cancelFlag->storeRelaxed(1);
+    }
+    m_cancelFlag = QSharedPointer<QAtomicInt>::create(0);
+}
+
 void Widget::startFileScanning(const QString& dirPath, const QStringList& extensions)
 {
-    resetProgressDialog();
+    // 串行扫描多个目录时不能重置进度状态，否则计数会互相覆盖
+    if (m_pendingDirs.isEmpty()) {
+        resetProgressDialog();
+        beginNewJob();
+    }
     showProgressDialog(tr("Scanning Files" /* "正在扫描文件" */));
     setUiBusy(true);
 
-    FileScanWorker* worker = new FileScanWorker(dirPath, extensions, &m_cancelFlag);
+    FileScanWorker* worker = new FileScanWorker(dirPath, extensions, m_cancelFlag);
     connect(worker, &FileScanWorker::progressUpdated, this, &Widget::onFileScanProgress);
     connect(worker, &FileScanWorker::scanCompleted, this, &Widget::onFileScanCompleted);
     connect(worker, &FileScanWorker::scanError, this, &Widget::onFileScanError);
@@ -1308,6 +1761,7 @@ void Widget::startEncodingDetection(const QStringList& files)
     }
 
     resetProgressDialog();
+    beginNewJob();
     m_totalFilesToProcess = files.size();
     m_processedFiles = 0;
 
@@ -1326,9 +1780,10 @@ void Widget::startEncodingDetection(const QStringList& files)
 
     // 启动多个EncodingDetectWorker并行处理
     for (const QString& filePath : files) {
-        EncodingDetectWorker* worker = new EncodingDetectWorker(filePath, &m_cancelFlag);
+        EncodingDetectWorker* worker = new EncodingDetectWorker(filePath, m_cancelFlag);
         connect(worker, &EncodingDetectWorker::resultReady, this, &Widget::onEncodingDetected);
         connect(worker, &EncodingDetectWorker::errorOccurred, this, &Widget::onEncodingDetectError);
+        connect(worker, &EncodingDetectWorker::taskFinished, this, &Widget::onDetectTaskFinished);
         m_threadPool->start(worker);
     }
 }
@@ -1347,9 +1802,22 @@ void Widget::startFileConversion()
     QList<int> unknownRows;
 
     for (int row = 0; row < total; ++row) {
-        QString fromEncoding = ui_fileModel->item(row, COL_ENCODE)->text();
-        QString toEncoding = ui_fileModel->item(row, COL_OUT_ENCODE)->text();
-        QString filePath = ui_fileModel->item(row, COL_FULLPATH)->text();
+        QStandardItem* fromItem = ui_fileModel->item(row, COL_ENCODE);
+        QStandardItem* toItem   = ui_fileModel->item(row, COL_OUT_ENCODE);
+        QStandardItem* pathItem = ui_fileModel->item(row, COL_FULLPATH);
+        if (!fromItem || !toItem || !pathItem) {
+            continue;
+        }
+
+        const QString fromEncoding = fromItem->text();
+        const QString toEncoding   = toItem->text();
+        const QString filePath     = pathItem->text();
+
+        // 读不出来的文件再试也没意义，跳过但保留在列表里
+        QStandardItem* statusItem = ui_fileModel->item(row, COL_STATUS);
+        if (statusItem && statusItem->data(ROLE_UNREADABLE).toBool()) {
+            continue;
+        }
 
         // 未知编码先收集，稍后统一询问
         if (rowStatus(row) == StatusUnknown || fromEncoding == tr("Unknown" /* "未知" */)) {
@@ -1394,7 +1862,7 @@ void Widget::startFileConversion()
     }
 
     if (filesToConvert.isEmpty()) {
-        updateStatusBar();
+        refreshFilterView();
         if (!unknownRows.isEmpty()) {
             QMessageBox::information(this, tr("Info" /* "提示" */),
                 tr("No files were converted. %1 file(s) still have unknown encoding." /* "没有转换任何文件，仍有 %1 个文件编码未知。" */)
@@ -1407,17 +1875,12 @@ void Widget::startFileConversion()
         return;
     }
 
-    // 询问是否备份
-    QMessageBox::StandardButton reply;
-    reply = QMessageBox::question(this, tr("Backup" /* "备份" */),
-                                 tr("Found %1 file(s) to convert.\nDo you want to create backup files (.bak) before conversion?" /* "找到 %1 个文件需要转换。\n是否在转换前创建备份文件（.bak）？" */)
-                                 .arg(filesToConvert.size()),
-                                 QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
-
-    bool needBackup = (reply == QMessageBox::Yes);
+    // 备份与否由工具栏上的常驻勾选框决定，不再每次弹窗询问
+    const bool needBackup = ui_backup->isChecked();
 
     // 重置进度并开始转换
     resetProgressDialog();
+    beginNewJob();
     m_totalFilesToProcess = filesToConvert.size();
     m_conversionSuccessCount = 0;
     m_conversionFailCount = 0;
@@ -1439,9 +1902,10 @@ void Widget::startFileConversion()
         QString fromEncoding = ui_fileModel->item(row, COL_ENCODE)->text();
         QString toEncoding = ui_fileModel->item(row, COL_OUT_ENCODE)->text();
 
-        FileConvertWorker* worker = new FileConvertWorker(filePath, fromEncoding, toEncoding, needBackup, &m_cancelFlag);
+        FileConvertWorker* worker = new FileConvertWorker(filePath, fromEncoding, toEncoding, needBackup, m_cancelFlag);
         connect(worker, &FileConvertWorker::progressUpdated, this, &Widget::onFileConvertProgress);
         connect(worker, &FileConvertWorker::conversionError, this, &Widget::onFileConvertError);
+        connect(worker, &FileConvertWorker::taskFinished, this, &Widget::onConvertTaskFinished);
         m_threadPool->start(worker);
     }
 }

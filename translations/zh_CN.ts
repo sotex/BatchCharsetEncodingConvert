@@ -7,18 +7,9 @@
         <source>Batch Charset Encoding Conversion</source>
         <translation>批量字符集编码转换</translation>
     </message>
-    <message>
-        <source>Select Files...</source>
-        <translation type="vanished">选择文件...</translation>
-    </message>
-    <message>
-        <source>Select Folder...</source>
-        <translation type="vanished">选择文件夹...</translation>
-    </message>
-    <message>
-        <source>Convert Encoding...</source>
-        <translation type="vanished">转换编码...</translation>
-    </message>
+    
+    
+    
     <message>
         <source>Exit</source>
         <translation>退出</translation>
@@ -187,10 +178,7 @@
         <source>Open Location</source>
         <translation>打开所在位置</translation>
     </message>
-    <message>
-        <source>Open with Notepad</source>
-        <translation type="vanished">使用记事本打开</translation>
-    </message>
+    
     <message>
         <source>Remove</source>
         <translation>移除</translation>
@@ -203,24 +191,10 @@
         <source>Please select file encoding:</source>
         <translation>请选择文件编码：</translation>
     </message>
-    <message>
-        <source>Select Encoding</source>
-        <translation type="vanished">选择编码</translation>
-    </message>
-    <message>
-        <source>File &apos;%1&apos; has unknown encoding.
-Please select the encoding:</source>
-        <translation type="vanished">文件 &apos;%1&apos; 的编码未知。
-请选择编码：</translation>
-    </message>
-    <message>
-        <source>Apply to all unknown encoding files</source>
-        <translation type="vanished">应用到所有未知编码文件</translation>
-    </message>
-    <message>
-        <source>Skip</source>
-        <translation type="vanished">跳过</translation>
-    </message>
+    
+    
+    
+    
     <message>
         <source>Scanning: %1</source>
         <translation>正在扫描：%1</translation>
@@ -249,18 +223,8 @@ Please select the encoding:</source>
         <source>Converting: %1</source>
         <translation>正在转换：%1</translation>
     </message>
-    <message>
-        <source>Conversion completed:
-</source>
-        <translation type="vanished">转换完成：
-</translation>
-    </message>
-    <message>
-        <source>Success: %1 file(s)
-</source>
-        <translation type="vanished">成功：%1 个文件
-</translation>
-    </message>
+    
+    
     <message>
         <source>Failed: %1 file(s)</source>
         <translation>失败：%1 个文件</translation>
@@ -281,24 +245,13 @@ Please select the encoding:</source>
         <source>Starting detection...</source>
         <translation>开始检测...</translation>
     </message>
-    <message>
-        <source>All files have unknown encoding. Please select encoding manually.</source>
-        <translation type="vanished">所有文件均为未知编码，请手动选择编码。</translation>
-    </message>
+    
     <message>
         <source>No files need to be converted.</source>
         <translation>没有需要转换的文件。</translation>
     </message>
-    <message>
-        <source>Backup</source>
-        <translation>备份</translation>
-    </message>
-    <message>
-        <source>Found %1 file(s) to convert.
-Do you want to create backup files (.bak) before conversion?</source>
-        <translation>找到 %1 个文件需要转换。
-是否在转换前创建备份文件（.bak）？</translation>
-    </message>
+    
+    
     <message>
         <source>Converting Files</source>
         <translation>正在转换文件</translation>
@@ -311,26 +264,17 @@ Do you want to create backup files (.bak) before conversion?</source>
         <source>Add Files...</source>
         <translation>添加文件...</translation>
     </message>
-    <message>
-        <source>Add one or more text files to the list</source>
-        <translation>向列表中添加一个或多个文本文件</translation>
-    </message>
+    
     <message>
         <source>Add Folder...</source>
         <translation>添加文件夹...</translation>
     </message>
-    <message>
-        <source>Scan a folder recursively and add matching files</source>
-        <translation>递归扫描文件夹并添加匹配的文件</translation>
-    </message>
+    
     <message>
         <source>Clear List</source>
         <translation>清空列表</translation>
     </message>
-    <message>
-        <source>Remove all files from the list</source>
-        <translation>移除列表中的全部文件</translation>
-    </message>
+    
     <message>
         <source>Output:</source>
         <translation>统一输出：</translation>
@@ -347,10 +291,7 @@ Do you want to create backup files (.bak) before conversion?</source>
         <source>Convert Now</source>
         <translation>开始转换</translation>
     </message>
-    <message>
-        <source>Convert all files that need conversion</source>
-        <translation>转换所有需要转换的文件</translation>
-    </message>
+    
     <message>
         <source>Select Files</source>
         <translation>选择文件</translation>
@@ -486,6 +427,58 @@ Select their source encoding to include them:</source>
     <message>
         <source>No files were converted. %1 file(s) still have unknown encoding.</source>
         <translation>没有转换任何文件，仍有 %1 个文件编码未知。</translation>
+    </message>
+    <message>
+        <source>Add one or more text files to the list (Ctrl+O)</source>
+        <translation>向列表中添加一个或多个文本文件（Ctrl+O）</translation>
+    </message>
+    <message>
+        <source>Scan a folder recursively and add matching files (Ctrl+Shift+O)</source>
+        <translation>递归扫描文件夹并添加匹配的文件（Ctrl+Shift+O）</translation>
+    </message>
+    <message>
+        <source>Remove all files from the list (Ctrl+L)</source>
+        <translation>移除列表中的全部文件（Ctrl+L）</translation>
+    </message>
+    <message>
+        <source>Backup (.bak)</source>
+        <translation>备份（.bak）</translation>
+    </message>
+    <message>
+        <source>Keep a copy of the original file before overwriting it</source>
+        <translation>覆盖前保留原始文件副本</translation>
+    </message>
+    <message>
+        <source>Convert all files that need conversion (Ctrl+Enter)</source>
+        <translation>转换所有需要转换的文件（Ctrl+Enter）</translation>
+    </message>
+    <message>
+        <source>Filter by file name or path</source>
+        <translation>按文件名或路径筛选</translation>
+    </message>
+    <message>
+        <source>Ctrl+F to focus, Esc to clear</source>
+        <translation>Ctrl+F 聚焦，Esc 清除</translation>
+    </message>
+    <message>
+        <source>All statuses</source>
+        <translation>全部状态</translation>
+    </message>
+    <message>
+        <source>%1 dropped file(s) are already in the list.</source>
+        <translation>拖入的 %1 个文件已在列表中。</translation>
+    </message>
+    <message>
+        <source>%1 file(s) were not detected because the operation was cancelled.</source>
+        <translation>有 %1 个文件因操作被取消而未检测。</translation>
+    </message>
+    <message>
+        <source>Cancelled: %1 file(s)</source>
+        <translation>已取消：%1 个文件</translation>
+    </message>
+    <message>
+        <source>Shown: %1</source>
+        <translation>显示 %1</translation>
     </message>
 </context>
 </TS>
